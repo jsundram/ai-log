@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """File a claude.ai data export into logs/claude.ai/.
 
-    python3 chats.py ~/Downloads/manifest-<…>.json
+    python3 chats.py --open ~/Downloads/manifest-<…>.json
 
 Ask for the export at claude.ai → Settings → Privacy → Export data. The
-email links to a manifest; download each zip it lists (the links expire after
-a day) next to it, then run this on the manifest. It writes:
+email links to a manifest; download it. `--open` opens each zip's link in
+your browser, waits for the zips to land in ~/Downloads, then files them.
+The links expire after a day and may stop working once opened, so a zip
+that's already there is never fetched again. Without `--open` it files the
+zips it finds next to the manifest or in ~/Downloads. It writes:
 
     logs/claude.ai/conversations/<uuid>.json   one chat each, as exported
     logs/claude.ai/projects/<uuid>.json        claude.ai projects, with their documents
     logs/claude.ai/memories/<uuid>.json        what claude.ai remembers about you
+    logs/claude.ai/routines/<id>.json          scheduled cloud tasks, with their prompts
+    logs/claude.ai/routine_runs.jsonl          a line per run: when, status, its session
     logs/claude.ai/exports/<date>/frames.tar.zst
                                                every artifact version in the export,
                                                as exported, in one archive
@@ -33,6 +38,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +46,8 @@ sys.path.insert(0, HERE)
 import artifacts  # noqa: E402
 
 OUT = artifacts.OUT
+DOWNLOADS = os.path.expanduser("~/Downloads")
+WAIT = 30 * 60   # seconds to wait for the browser's downloads
 _UUID = re.compile(r"^[0-9a-f-]{36}$")
 _VERSION = re.compile(r"^artifacts/([0-9a-f-]{36})/versions/([0-9]+-[0-9a-f]+)\.html$")
 
@@ -67,6 +75,34 @@ def file_each(z, member, folder):
         write_json(path, r)
         n += 1
     return n
+
+
+def routines(z):
+    """Scheduled cloud tasks -> routines/<id>.json, newest kept; their runs -> routine_runs.jsonl, merged."""
+    data = {os.path.basename(n): json.loads(z.read(n))["claude_code_cloud"] for n in z.namelist() if n.endswith(".json")}
+    n = 0
+    for r in data.get("routines.json", []):
+        path = os.path.join(OUT, "routines", r["routine_id"] + ".json")
+        if os.path.exists(path):
+            old = json.load(open(path, encoding="utf-8"))
+            if (old.get("updated_at") or "") > (r.get("updated_at") or ""):
+                continue
+        write_json(path, r)
+        n += 1
+    # A run has no id of its own; a routine runs once per scheduled time.
+    jl = os.path.join(OUT, "routine_runs.jsonl")
+    runs = {}
+    if os.path.exists(jl):
+        for line in open(jl, encoding="utf-8"):
+            r = json.loads(line)
+            runs[(r["routine_id"], r["scheduled_for"])] = r
+    for r in data.get("routine_runs.json", []):
+        runs[(r["routine_id"], r["scheduled_for"])] = r
+    with open(jl + ".tmp", "w", encoding="utf-8") as f:
+        for r in sorted(runs.values(), key=lambda r: r["scheduled_for"]):
+            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(jl + ".tmp", jl)
+    return n, len(runs)
 
 
 def frames(z, dst):
@@ -137,14 +173,48 @@ def artifact_rows(z, pages, archive):
     return len(meta), n
 
 
+def zip_path(f, where):
+    """A manifest file's zip: next to the manifest, else in ~/Downloads, where the browser puts it."""
+    name = os.path.basename(f["filename"])
+    for d in (where, DOWNLOADS):
+        if os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return os.path.join(where, name)
+
+
+def download(manifest, where):
+    """Open each missing zip's link once in the browser, then wait for the downloads.
+
+    A link may stop working once it's been opened, so one whose zip is already
+    there, or that has expired, is never opened.
+    """
+    made = datetime.datetime.fromisoformat(manifest["created_at"])
+    if datetime.datetime.now(datetime.timezone.utc) - made > datetime.timedelta(hours=24):
+        sys.exit("the links expired a day after %s; ask for a new export" % manifest["created_at"][:16])
+    missing = [f for f in manifest["data_files"] if not os.path.exists(zip_path(f, where))]
+    for f in missing:
+        print("opening %s" % f["filename"], flush=True)
+        if subprocess.run(["open", f["export_url"]], stderr=subprocess.DEVNULL).returncode:
+            print("  couldn't open it; click it instead: %s" % f["export_url"], flush=True)
+    deadline = time.time() + WAIT
+    while missing and time.time() < deadline:
+        time.sleep(5)
+        missing = [f for f in missing if not zipfile.is_zipfile(zip_path(f, where))]
+    for f in missing:
+        print("still downloading after %d minutes: %s" % (WAIT // 60, f["filename"]), file=sys.stderr)
+
+
 def main():
-    if len(sys.argv) != 2 or not sys.argv[1].endswith(".json"):
+    args = [a for a in sys.argv[1:] if a != "--open"]
+    if len(args) != 1 or not args[0].endswith(".json"):
         sys.exit(__doc__)
-    manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-    where = os.path.dirname(os.path.abspath(sys.argv[1]))
+    manifest = json.load(open(args[0], encoding="utf-8"))
+    where = os.path.dirname(os.path.abspath(args[0]))
+    if "--open" in sys.argv:
+        download(manifest, where)
     date = (manifest.get("created_at") or datetime.date.today().isoformat())[:10]
     for f in manifest["data_files"]:
-        path = os.path.join(where, os.path.basename(f["filename"]))
+        path = zip_path(f, where)
         if not os.path.exists(path):
             print("missing %s: download it from the manifest's link" % f["filename"], file=sys.stderr)
             continue
@@ -157,6 +227,9 @@ def main():
             elif cat in ("projects", "memories"):
                 n = sum(file_each(z, m, cat) for m in names)
                 print("%d %s" % (n, cat))
+            elif cat == "claude_code_cloud":
+                n, runs = routines(z)
+                print("%d routines, %d runs in all" % (n, runs))
             elif cat == "frames":
                 archive = os.path.join(OUT, "exports", date, "frames.tar.zst")
                 pages = frames(z, archive)

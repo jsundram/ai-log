@@ -21,6 +21,7 @@ logs/cloud/…                                                  cloud sessions, 
 logs/index/sessions.jsonl, prompts.jsonl, days.jsonl          one index over all of it
 logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai artifacts
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
+logs/claude.ai/routines/<id>.json, routine_runs.jsonl         scheduled cloud tasks and each run, from the same export
 logs/claude.ai/exports/<date>/frames.tar.zst                  every artifact version in that export
 logs/chatgpt/conversations/<id>.json, files.jsonl             ChatGPT chats and their files, from its data export
 logs/chatgpt/templates.json                                   its projects and custom GPTs; name them here
@@ -46,9 +47,14 @@ new and changed artifacts through `artifacts.py`. Each saved version is kept;
 an artifact with none came from a claude.ai chat or a cloud session.
 
 claude.ai chats come from its data export (Settings → Privacy → Export data).
-The email links to a manifest listing a few zips; download them next to it
-within a day, then run `python3 chats.py ~/Downloads/manifest-<…>.json`. It
-files each chat, project and memory, and keeps every artifact version in one
+The email links to a manifest listing a few zips. Download the manifest, then
+run `python3 chats.py --open ~/Downloads/manifest-<…>.json` (from a Claude
+Code session, `! python3 chats.py --open …`, since the sandbox can't open a
+browser). It opens each zip's link once in your browser, waits for the
+downloads, and imports them. The links expire after a day and may stop
+working once opened, so a zip already in Downloads is never fetched again. It
+files each chat, project, memory and scheduled cloud task (with every run's
+time, status and session), and keeps every artifact version in one
 archive per export (394 MB of pages is 41 MB together). The index lists each
 chat as a session with app `claude.ai`. The account and login-history file is
 skipped.
