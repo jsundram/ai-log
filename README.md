@@ -19,7 +19,7 @@ logs/<machine>/full/…                                         the full archive
 logs/<machine>/timezone.jsonl                                 the machine's timezone, a line each time it changes
 logs/cloud/…                                                  cloud sessions, fetched by cloud.py
 logs/gitlab/projects, merge_requests, events, commits.jsonl  your GitLab activity, fetched by gitlab.py
-logs/index/sessions.jsonl, prompts.jsonl, days.jsonl          one index over all of it
+logs/index/sessions.jsonl, prompts.jsonl, days.jsonl, gitlab.jsonl  one index over all of it
 logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai artifacts
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
 logs/claude.ai/routines/<id>.json, routine_runs.jsonl         scheduled cloud tasks and each run, from the same export
@@ -40,7 +40,27 @@ python3 ailog.py --force         # redo everything (after changing skeleton.py)
 python3 index.py                 # rebuild logs/index from every machine's skeletons
 ./install.sh                     # run ailog.py daily at 9 a.m. with launchd (once per machine)
 ./install.sh --remove
+python3 status.py --month 2026-11   # is all of November in? what's left to do
 ```
+
+### Is a month complete?
+
+`status.py` prints one line per source and, for each one not "ok", what to
+run. A month is ready for github-month-review when every line says "ok".
+`update.py` there runs it after fetching. On the 1st, then, the steps are the
+ones it names: request the claude.ai export, do the ChatGPT browser capture,
+run `/save-artifacts`, then `cloud.py --month` and `gitlab.py --month`
+(github-month-review's `./update.sh` runs both). The daily run covers this
+Mac. Cloud sessions no longer need a scheduled fetch: the hook keeps each
+transcript on GitHub until `cloud.py` collects it.
+
+It asks GitHub whether Claude's commits that month name sessions the index
+lacks, whether the hook pushed transcripts not yet fetched, and whether you
+pushed to a repo without the hook; run it with the sandbox off, or with
+`--offline` to skip those. It also lists GitLab commits and merge requests
+that no archived session made, with the session running nearest to each: in
+November 2026 that was a cloud session that went on for a day after it was
+archived, and `cloud.py --session` added what followed.
 
 Artifacts need a Claude session to read them, so they aren't part of the daily
 job. In a Claude Code session here, run `/save-artifacts` now and then: it saves
@@ -189,7 +209,9 @@ compaction (the summary that starts "This session is being continued…"),
 while the cloud machine still holds all of it. `cloud.py` notices (the first
 message answers one that isn't in the file, or a compaction comes before any
 reply), logs it as `truncated` in `teleport.jsonl` and warns, naming the
-session. It never replaces a staged copy with one that starts later. To get
+session. It never replaces a staged copy with one that starts later; if the
+session went on since that copy was made, it adds what's new to its end, so
+`cloud.py --session <id> --repo <owner/name>` refetches one safely. To get
 the whole session, export it by hand from the cloud machine, through a
 temporary branch:
 
@@ -269,6 +291,11 @@ rerunning is safe. A personal access token with the `read_api` scope, in
 and lifts the hourly limit for unauthenticated use, which a few runs can use
 up. It's never printed.
 
+`index.py` credits each GitLab commit and merge request to the sessions that
+made it, so github-month-review can file their hours under the project
+rather than the folder they ran in (the LilyPond fix ran in
+boccherini-opus-48). See `gitlab.jsonl` below.
+
 `--machine`, `--claude-dir` and `--codex-dir` point it elsewhere, e.g. at a
 backup: `--machine dymaxion --claude-dir ~/Dropbox/Code/settings/dymaxion.backup/.claude --no-codex`.
 
@@ -279,7 +306,7 @@ No dependencies; it runs on macOS's own `/usr/bin/python3`.
 
 ## Reading it: start with the index
 
-`index.py` reads both apps' skeletons on every machine and writes three files
+`index.py` reads both apps' skeletons on every machine and writes four files
 in one shape. Most questions about a month can be answered from these alone;
 each session row names its skeleton for anything deeper.
 
@@ -309,10 +336,17 @@ each session row names its skeleton for anything deeper.
 ChatGPT chat's project or custom GPT: `kind`, `id`, and the `name` you gave
 it in `templates.json`), `git` (commits, pushes, branches and PRs, with PR numbers and URLs),
 `remoteIds` (the session's claude.ai ids; a commit's `Claude-Session:
-https://claude.ai/code/session_<id>` line names one), and
+https://claude.ai/code/session_<id>` line names one), `gitlab` (the GitLab
+projects it made commits or merge requests for), and
 `skeleton`, the path of its skeleton under `logs/`.
 
-The index makes three judgment calls. Change them in `index.py`.
+**`gitlab.jsonl`**, one line per GitLab commit or merge request of yours,
+from `gitlab.py`: `kind` (`commit` or `mergeRequest`), `project` (for a
+fork's commit, the project it's forked from), `public`, `title`, `time`,
+`url`, the commit's `sha`, `in`, `author` and `committer` or the merge
+request's `iid`, `state` and `merged`, and `sessions`, the ones that made it.
+
+The index makes four judgment calls. Change them in `index.py`.
 
 - **Hands-on time** is the union of a 15-minute window after each prompt you
   typed. A day's hours are the union across every session, app and machine.
@@ -321,6 +355,12 @@ The index makes three judgment calls. Change them in `index.py`.
 - **Duplicates.** A session found on two machines is listed once, with
   `alsoOn` naming the other. A prompt copied into a forked session is counted
   in the session where it first appeared.
+- **Who made a GitLab commit or merge request**: a session whose transcript
+  names it (its short sha, or `!<iid>` or `merge_requests/<iid>`) within two
+  minutes of its making, as the output of the commit, push or request does. A
+  session that only reads about it names it later. In October and November
+  2026 the makers named theirs within 49 seconds, and the soonest reader
+  after 3½ minutes. A subagent's credit goes to its session.
 
 The index is derived and rebuilt from scratch in a few seconds. It isn't
 rebuilt on a schedule: run `index.py` before reading it, on one machine at a
@@ -404,7 +444,8 @@ unreviewed first draft, known to have false positives; nothing runs it.
   commits, or an unmerged branch since deleted). The part of a long session
   before its last compaction when teleport drops it, until you export it by
   hand. Codex cloud tasks aren't fetched at all.
-- GitLab activity until you run `gitlab.py`.
+- GitLab activity until you run `gitlab.py`. A GitLab merge request opened by
+  hand in the browser has no session.
 - Large tool outputs that Claude Code saves to side files
   (`<session>/tool-results/`), and its file-edit backups.
 - Plans and memory are copied as they are now; earlier versions aren't kept.

@@ -95,18 +95,22 @@ def installed(repo):
                           capture_output=True).returncode == 0
 
 
-def status(days=90):
-    """Your GitHub repos pushed in the last `days`, and whether each has the hook."""
-    since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+def repos(since):
+    """Your GitHub repos pushed since the date: (repo, private, hooked, checkout or None)."""
     out = subprocess.run(["gh", "api", "user/repos?affiliation=owner&per_page=100", "--paginate", "--jq",
-                          '.[] | select(.pushed_at >= "%s") | [.full_name, .default_branch, .private] | @tsv' % since],
-                         capture_output=True, text=True, check=True).stdout
+                          '.[] | select(.pushed_at >= "%s") | [.full_name, .default_branch, .private] | @tsv'
+                          % since.isoformat()], capture_output=True, text=True, check=True).stdout
     for line in out.splitlines():
         repo, _, private = line.split("\t")
         local = os.path.join(os.path.expanduser("~/Dropbox/Code"), repo.split("/")[-1])
-        print("%-10s %-8s %-40s %s" % ("hooked" if installed(repo) else "no hook",
-                                       "private" if private == "true" else "public", repo,
-                                       local if os.path.isdir(local) else "(no checkout)"))
+        yield repo, private == "true", installed(repo), local if os.path.isdir(local) else None
+
+
+def status(days=90):
+    """Your GitHub repos pushed in the last `days`, and whether each has the hook."""
+    for repo, private, hooked, local in repos(datetime.date.today() - datetime.timedelta(days=days)):
+        print("%-10s %-8s %-40s %s" % ("hooked" if hooked else "no hook", "private" if private else "public",
+                                       repo, local or "(no checkout)"))
 
 
 def main():

@@ -55,6 +55,8 @@ while the cloud machine still holds all of it. This flags that as
 "truncated" in teleport.jsonl and warns; a staged copy that starts earlier
 is never replaced by one that starts later. Export the whole transcript by
 hand (see README) and file it with --import, which stages it the same way.
+If the session went on after the earlier copy was made, what's new is added
+to that copy's end ("extended"), so --session refetches one safely.
 """
 
 import argparse
@@ -389,7 +391,9 @@ def stage(sid, repo, kept, clone_dir):
 
     Returns the path, the prompts kept, and what happened: "written",
     "unchanged", or "kept" when a staged copy that starts earlier was kept
-    instead, since a later start means a truncated download.
+    instead, since a later start means a truncated download. If the session
+    went on after that copy was made, what's new is added to its end:
+    "extended".
     """
     local = os.path.join(CODE, repo.split("/")[-1])
     for r in kept:
@@ -402,10 +406,17 @@ def stage(sid, repo, kept, clone_dir):
     if os.path.exists(dst):
         with open(dst, encoding="utf-8") as f:
             have = parse_ts(json.loads(f.readline()).get("timestamp") or "")
-            if have and have < parse_ts(first):
+            old = f.readlines()
+        if have and have < parse_ts(first):
+            seen = {json.loads(l).get("uuid") or l for l in old}
+            new = [(r, l) for r, l in zip(kept, lines) if (r.get("uuid") or l) not in seen]
+            if not any(r.get("uuid") for r, _ in new):   # nothing but bookkeeping records
                 return dst, prompts, "kept"
-            if f.readlines() == lines:
-                return dst, prompts, "unchanged"
+            with open(dst, "a", encoding="utf-8") as f:
+                f.writelines(l for _, l in new)
+            return dst, prompts, "extended"
+        if old == lines:
+            return dst, prompts, "unchanged"
     head = {"type": "cloud-session", "timestamp": first, "url": "https://claude.ai/code/session_" + sid,
             "repo": repo, "fetched": iso(now())}
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -450,7 +461,8 @@ def import_(path, sid, repo):
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
     dst, prompts, outcome = stage(sid, repo, records, "/home/user/" + repo.split("/")[-1])
     kept = outcome == "kept"
-    status = "kept-existing" if kept else "truncated" if truncated(records) else "imported"
+    status = "kept-existing" if kept else outcome if outcome == "extended" else \
+        "truncated" if truncated(records) else "imported"
     note(session=sid, repo=repo, status=status, prompts=prompts, source=os.path.abspath(path), sha256=digest, file=dst)
     print("%s  session_%s  %s  %d prompts  sha256 %s" % (status, sid, repo, prompts, digest))
     if kept:
@@ -522,10 +534,10 @@ def main():
         try:
             dst, prompts, outcome = stage(sid, s["repo"], fetch_pushed(sid, s), "/home/user/" + s["repo"].split("/")[-1])
             if outcome != "unchanged":
-                note(session=sid, repo=s["repo"], status="pushed" if outcome == "written" else "kept-existing",
+                note(session=sid, repo=s["repo"], status="kept-existing" if outcome == "kept" else "pushed",
                      prompts=prompts, pushedAt=s["date"], file=dst)
             print("%-9s session_%s  %s  %d prompts" % (outcome, sid, s["repo"], prompts), flush=True)
-            done += outcome == "written"
+            done += outcome in ("written", "extended")
             if outcome != "kept":
                 filed.append((sid, s, dst))
         except Exception as e:
@@ -558,10 +570,11 @@ def main():
                 os.rmdir(os.path.dirname(src))   # only if now empty
             except OSError:
                 pass
-            status = "truncated" if short else "ok"
+            # A copy that starts earlier, now with what followed it, is whole.
+            status = outcome if outcome == "extended" else "truncated" if short else "ok"
             note(session=sid, repo=repo, status=status, prompts=prompts, file=dst, keptExisting=kept)
             print("%-7s session_%s  %s  %d prompts" % (status, sid, repo, prompts), flush=True)
-            if short:
+            if short and outcome != "extended":
                 print("WARNING session_%s: teleport returned only what followed a compaction; %s. "
                       "Export it by hand (README) and file it with --import." % (
                           sid, "kept the copy already staged, which starts earlier" if kept

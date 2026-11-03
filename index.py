@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build one index over every machine's skeletons, Claude and Codex alike.
 
-    python3 index.py            # writes logs/index/{sessions,prompts,days}.jsonl
+    python3 index.py            # writes logs/index/{sessions,prompts,days,gitlab}.jsonl
 
 The skeletons keep each app's own record format. This reads both and writes
 three files in one shape, for github-month-review and anything else that asks
@@ -13,6 +13,12 @@ three files in one shape, for github-month-review and anything else that asks
     prompts.jsonl   one line per typed prompt, oldest first
     days.jsonl      one line per local day: prompts, hands-on hours,
                     projects, apps, machines
+    gitlab.jsonl    one line per GitLab commit or merge request of yours (from
+                    gitlab.py), whether its project is public, and the
+                    sessions that made it: those that name
+                    it within two minutes of its making. Each such session's row
+                    lists the project under "gitlab"; a fork's commits count
+                    for the project it's forked from.
 
 The index is derived; it is rebuilt from scratch each time and never edited.
 Run it on one machine at a time (it reads every machine's folder), so two
@@ -32,6 +38,7 @@ import zoneinfo
 HERE = os.path.dirname(os.path.abspath(__file__))
 TZ = zoneinfo.ZoneInfo("America/New_York")
 WINDOW = datetime.timedelta(minutes=15)   # each typed prompt counts as 15 hands-on minutes
+NEAR = datetime.timedelta(minutes=2)      # a session made a GitLab commit if it names it this close to it
 CODE = os.path.join(os.path.expanduser("~"), "Dropbox", "Code") + os.sep
 _REMOTE = re.compile(r"(?:cse_|session_)([A-Za-z0-9]{20,})")
 EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
@@ -121,6 +128,7 @@ class Session:
         self.git = []               # pushes and pull requests
         self.remote = []            # claude.ai session ids, as in commits' Claude-Session lines
         self.sources = None         # ChatGPT: where the chat came from, "export" and/or "browser"
+        self.gitlab = []            # GitLab projects it made commits or merge requests for
 
     def stamp(self, r):
         t = parse_ts(r.get("timestamp"))
@@ -153,7 +161,7 @@ class Session:
             "tokens": dict(self.tokens) or None, "costUSD": self.cost,
             "filesChanged": self.files, "artifacts": self.artifacts, "attachments": self.attachments,
             "template": self.template, "git": self.git,
-            "remoteIds": self.remote, "sources": self.sources,
+            "remoteIds": self.remote, "sources": self.sources, "gitlab": self.gitlab,
             "skeleton": os.path.relpath(self.path, os.path.join(HERE, "logs")),
         }
 
@@ -383,6 +391,64 @@ def history_prompts(machine, app, path, known):
     return out
 
 
+# --- GitLab -----------------------------------------------------------------
+
+def gitlab_items(logs):
+    """Your GitLab commits and merge requests, from gitlab.py, each with a pattern for its name
+    and the project it's work on: a fork's commits count for what it's forked from."""
+    def rows(name):
+        p = os.path.join(logs, "gitlab", name + ".jsonl")
+        return list(records(p)) if os.path.exists(p) else []
+    upstream = {p["path"]: p.get("forkedFrom") or p["path"] for p in rows("projects")}
+    public = {upstream[p["path"]]: (p.get("forkedFromVisibility") if p.get("forkedFrom") else p.get("visibility"))
+              == "public" for p in rows("projects")}
+    items = []
+    for c in rows("commits"):
+        project = upstream.get(c["project"], c["project"])
+        items.append(({"kind": "commit", "project": project, "public": public.get(project, False), "in": c["project"],
+                       "sha": c["sha"], "title": c["message"].split("\n")[0], "time": c["committed"],
+                       "author": c["author"], "committer": c["committer"], "url": c["url"]},
+                      re.compile(r"(?<![0-9a-f])%s" % c["sha"][:7])))   # after "\n" too
+    for m in rows("merge_requests"):
+        items.append(({"kind": "mergeRequest", "project": m["project"], "public": m.get("visibility") == "public",
+                       "iid": m["iid"], "title": m["title"],
+                       "time": m["created"], "state": m["state"], "merged": m.get("merged"), "url": m["url"]},
+                      re.compile(r"(?:merge_requests/|(?<![0-9!])!)%d(?!\d)" % m["iid"])))
+    return items
+
+
+def gitlab_sessions(items, sessions):
+    """Credit each item to the sessions that name it within two minutes of its making: the
+    output of the commit or push, or of the request that opened it. A session that only
+    reads about it names it too, but later (in October: 4 minutes at the soonest)."""
+    def names(s, name, made):
+        with open(s.path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if name.search(line):
+                    try:
+                        t = parse_ts(json.loads(line).get("timestamp"))
+                    except ValueError:
+                        continue
+                    if t and abs(t - made) <= NEAR:
+                        return True
+        return False
+
+    by_id = {s.id: s for s in sessions}
+    for item, name in items:
+        made = parse_ts(item["time"])
+        item["sessions"] = []
+        for s in sessions:
+            if s.app not in ("claude", "codex") or not s.times or \
+                    not min(s.times) - NEAR <= made <= max(s.times) + NEAR or not names(s, name, made):
+                continue
+            owner = by_id.get(s.parent, s) if s.subagent else s
+            if owner.id not in item["sessions"]:
+                item["sessions"].append(owner.id)
+            if item["project"] not in owner.gitlab:
+                owner.gitlab.append(item["project"])
+    return sorted((item for item, _ in items), key=lambda i: parse_ts(i["time"]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--logs", default=os.path.join(HERE, "logs"))
@@ -426,6 +492,7 @@ def main():
         keep.also.append(drop.machine)
         best[k] = keep
     sessions = list(best.values())
+    gitlab = gitlab_sessions(gitlab_items(a.logs), sessions)
 
     # A forked session starts with a copy of its parent's messages, timestamps
     # and all. Count each prompt once, in the session where it first appears.
@@ -486,6 +553,7 @@ def main():
                          "sessions": len(d["sessions"]), "projects": dict(d["projects"].most_common()),
                          "apps": dict(d["apps"]), "machines": dict(d["machines"])}
                         for k, d in days.items()))
+    dump("gitlab.jsonl", gitlab)
     print("%d sessions, %d prompts, %d days -> %s" % (len(sessions), len(prompts), len(days), out))
     return 0
 

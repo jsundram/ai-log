@@ -9,7 +9,8 @@ Work that goes upstream through GitLab (a merge request from a fork) never
 shows up in a GitHub search. This keeps the facts of it, from the public API:
 
     logs/gitlab/projects.jsonl        your own projects and forks, with what each is forked from
-    logs/gitlab/merge_requests.jsonl  merge requests you opened, anywhere: state, branches, dates, links
+    logs/gitlab/merge_requests.jsonl  merge requests you opened, anywhere: state, branches, dates, links,
+                                      and whether the project is public
     logs/gitlab/events.jsonl          what you did: pushes, comments, MRs opened and merged
     logs/gitlab/commits.jsonl         commits on your projects by you or by Claude, with their branches
 
@@ -105,13 +106,25 @@ def user(name):
     return found[0]
 
 
+_visibility = {}
+
+
+def visibility(pid):
+    """A project's visibility: public, internal or private (seen only with a token)."""
+    if pid not in _visibility:
+        _visibility[pid] = get("projects/%d" % pid).get("visibility")
+    return _visibility[pid]
+
+
 def projects(uid):
     """Your own projects, each with what it's forked from (the list leaves that out)."""
     rows = []
     for p in get("users/%d/projects" % uid):
         p = get("projects/%d" % p["id"])
+        fork = p.get("forked_from_project") or {}
         rows.append({"id": p["id"], "path": p["path_with_namespace"], "url": p["web_url"],
-                     "forkedFrom": (p.get("forked_from_project") or {}).get("path_with_namespace"),
+                     "forkedFrom": fork.get("path_with_namespace"),
+                     "forkedFromVisibility": visibility(fork["id"]) if fork else None,
                      "defaultBranch": p.get("default_branch"), "visibility": p.get("visibility"),
                      "created": p.get("created_at"), "lastActivity": p.get("last_activity_at")})
     return rows
@@ -139,6 +152,7 @@ def merge_requests(name, since, until):
     rows = []
     for m in get("merge_requests", author_username=name, scope="all", updated_after=after, updated_before=before):
         rows.append({"project": m["references"]["full"].split("!")[0], "iid": m["iid"], "id": m["id"],
+                     "visibility": visibility(m["project_id"]),
                      "title": m["title"], "description": m.get("description"), "state": m["state"],
                      "sourceProjectId": m["source_project_id"], "sourceBranch": m["source_branch"],
                      "targetBranch": m["target_branch"], "sha": m.get("sha"),
