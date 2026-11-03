@@ -18,6 +18,7 @@ logs/<machine>/codex/automations, visualizations              copied as they are
 logs/<machine>/full/…                                         the full archive (below)
 logs/<machine>/timezone.jsonl                                 the machine's timezone, a line each time it changes
 logs/cloud/…                                                  cloud sessions, fetched by cloud.py
+logs/gitlab/projects, merge_requests, events, commits.jsonl  your GitLab activity, fetched by gitlab.py
 logs/index/sessions.jsonl, prompts.jsonl, days.jsonl          one index over all of it
 logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai artifacts
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
@@ -86,8 +87,14 @@ python3 cloud.py --month 2026-09          # sessions with commits that month
 python3 cloud.py --month 2026-09 --list   # just say what's missing
 ```
 
-It finds each session from its commits' `Claude-Session` line (a GitHub
-search), skips the ones already archived, and downloads the rest with
+It finds each session from the `Claude-Session` line in Claude's commits:
+a GitHub search (default branches only), the `claude/*` branches of your
+GitHub repos pushed that month (sessions whose branch was never merged), and
+the commits on your GitLab projects. The `claude` CLI can't list cloud
+sessions itself: `claude agents` shows only this Mac's. A session found only
+on GitLab is listed with repo `?`, since teleport needs its GitHub repo; give
+that with `--session <id> --repo <owner/name>`. It skips the ones already
+archived, and downloads the rest with
 `claude --teleport`, run from an empty git repo whose origin is the
 session's repo (under `~/.cache/ai-log/repos`), typing `/exit` once each has
 loaded. No code is downloaded and your own checkouts aren't touched. The
@@ -98,7 +105,59 @@ signed in. From a Claude Code session, run it with the sandbox off. It takes
 about 15 seconds a session, so for a busy month run it in the background or
 with `--limit 20`. Rerunning is safe: archived sessions are skipped, and a
 session that failed (claude.ai sometimes times out) is tried again. It can't
-see a session that made no commits or whose branch was never merged.
+see a session that made no commits, or whose unmerged branch was deleted.
+
+Teleport sometimes returns only the part of a long session after its last
+compaction (the summary that starts "This session is being continued…"),
+while the cloud machine still holds all of it. `cloud.py` notices (the first
+message answers one that isn't in the file, or a compaction comes before any
+reply), logs it as `truncated` in `teleport.jsonl` and warns, naming the
+session. It never replaces a staged copy with one that starts later. To get
+the whole session, export it by hand from the cloud machine, through a
+temporary branch:
+
+```sh
+# On the cloud machine, in a terminal of the session (or ask the session to run it).
+# <id> is the transcript's file name; ls -t lists the newest first.
+cd /home/user/<repo>
+gzip -c ~/.claude/projects/-home-user-<repo>/<id>.jsonl > /tmp/<id>.jsonl.gz
+sha256sum /tmp/<id>.jsonl.gz
+blob=$(git hash-object -w /tmp/<id>.jsonl.gz)
+tree=$(printf '100644 blob %s\t%s.jsonl.gz\n' "$blob" "<id>" | git mktree)
+git push origin "$(git commit-tree "$tree" -m 'transcript <id>')":refs/heads/transcript-<id>
+
+# On the Mac
+cd ~/Dropbox/Code/<repo>
+git fetch origin transcript-<id>
+git show FETCH_HEAD:<id>.jsonl.gz > "$TMPDIR/<id>.jsonl.gz"
+shasum -a 256 "$TMPDIR/<id>.jsonl.gz"        # must match the cloud machine's
+python3 ~/Dropbox/Code/ai-log/cloud.py --import "$TMPDIR/<id>.jsonl.gz" \
+    --session session_<cloud id> --repo <owner>/<repo>
+git push origin --delete transcript-<id>
+```
+
+The branch is an orphan made with git's plumbing, so the session's checkout
+isn't touched. It holds everything the session saw, so delete it as soon as
+the import is done. `--import` stages the file the way a teleport is staged
+(a `cloud-session` record first, `/home/user/<repo>` mapped to
+`~/Dropbox/Code/<repo>`), logs it in `teleport.jsonl` with its sha256, and
+runs `ailog.py` and `index.py`.
+
+GitLab work (merge requests from a fork, say) isn't on GitHub at all.
+`gitlab.py` keeps its facts, from the public API:
+
+```sh
+python3 gitlab.py --month 2026-10
+python3 gitlab.py --since 2026-06-01        # through today
+```
+
+It writes `logs/gitlab/`: `projects.jsonl` (yours, with what each is forked
+from), `merge_requests.jsonl` (the ones you opened, anywhere),
+`events.jsonl` (pushes, comments, MRs opened and merged) and
+`commits.jsonl` (commits on your projects by you or Claude, with their
+branches; a fork's upstream commits are left out). Each is merged by id, so
+rerunning is safe. Set `GITLAB_TOKEN` (read_api) to include private
+projects; it's never printed.
 
 `--machine`, `--claude-dir` and `--codex-dir` point it elsewhere, e.g. at a
 backup: `--machine dymaxion --claude-dir ~/Dropbox/Code/settings/dymaxion.backup/.claude --no-codex`.
@@ -232,7 +291,10 @@ unreviewed first draft, known to have false positives; nothing runs it.
 ## Not covered
 
 - Cloud sessions until you run `cloud.py`, and those it can't find (no
-  commits, or never merged). Codex cloud tasks aren't fetched at all.
+  commits, or an unmerged branch since deleted). The part of a long session
+  before its last compaction when teleport drops it, until you export it by
+  hand. Codex cloud tasks aren't fetched at all.
+- GitLab activity until you run `gitlab.py`.
 - Large tool outputs that Claude Code saves to side files
   (`<session>/tool-results/`), and its file-edit backups.
 - Plans and memory are copied as they are now; earlier versions aren't kept.
@@ -240,3 +302,16 @@ unreviewed first draft, known to have false positives; nothing runs it.
 - claude.ai and ChatGPT chats newer than the last export you imported, and
   audio or video you uploaded to ChatGPT.
 - Codex sessions on this Mac go back to September 2026, plus one from May.
+
+To validate a browser capture against the official export for the selected month:
+
+```sh
+python3 compare-chatgpt.py ~/Downloads/chatgpt-browser-2026-10.json ~/Downloads/<official-export>.zip
+```
+
+The comparison is read-only and reports missing chats, missing message IDs by
+role, content differences, and browser-only messages. For the original paginated
+October capture, the baseline is 39 October chats, 3,191 official messages,
+78 missing messages (all alternate branches), and zero content differences.
+After running the full-tree collector, repeat this check; successful requests
+alone do not establish complete coverage.

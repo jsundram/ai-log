@@ -5,11 +5,21 @@
     python3 cloud.py --since 2026-06-01       # through today
     python3 cloud.py --month 2026-09 --list   # say what's missing; fetch nothing
     python3 cloud.py --session session_01Ta8YQTWSD7RjQnv5hsUszZ --repo jsundram/AKM
+    python3 cloud.py --import session.jsonl.gz --session <id> --repo jsundram/AKM
 
 A session run on claude.ai leaves no transcript on any Mac. Its commits name
 it, in a `Claude-Session: https://claude.ai/code/session_<id>` line, and
-`claude --teleport session_<id>` downloads its transcript. This finds those
-ids with a GitHub commit search, skips the ones the index already has, and
+`claude --teleport session_<id>` downloads its transcript. The claude CLI
+has no way to list cloud sessions (`claude agents` shows only this Mac's), so
+this finds those ids in Claude's commits, three ways:
+
+  - a GitHub commit search, which sees only default branches;
+  - the claude/* branches of your GitHub repos pushed in the period, which
+    finds sessions whose branch was never merged;
+  - the commits on your GitLab projects (see gitlab.py). A session found
+    only there has no known GitHub repo; give it with --session and --repo.
+
+It skips the ones the index already has, and
 teleports each of the rest from an empty git repo whose origin is the
 session's repo, kept under ~/.cache/ai-log/repos, so no checkout of yours is
 touched and no code is downloaded. It answers the folder-trust prompt, types
@@ -36,16 +46,23 @@ It is safe to rerun: what's already archived is skipped. It exits 1 if any
 session failed (claude.ai sometimes times out); run the same command again.
 Run --list first to see what it will fetch.
 
-Only commits on a repo's default branch are searchable, so a cloud session
-whose branch was never merged is missed, as is one that made no commits.
-A session is found by its commits' dates, so run it after the month's
-branches have merged.
+A session that made no commits is missed, as is one whose unmerged branch
+was deleted. A session is found by its commits' dates.
+
+Teleport sometimes returns only what came after the session's last
+compaction: the transcript starts with "This session is being continued…"
+while the cloud machine still holds all of it. This flags that as
+"truncated" in teleport.jsonl and warns; a staged copy that starts earlier
+is never replaced by one that starts later. Export the whole transcript by
+hand (see README) and file it with --import, which stages it the same way.
 """
 
 import argparse
 import fcntl
 import datetime
 import glob
+import gzip
+import hashlib
 import json
 import os
 import pty
@@ -59,6 +76,9 @@ import termios
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import gitlab  # noqa: E402
+
 CACHE = os.path.expanduser("~/.cache/ai-log")
 CLONES = os.path.join(CACHE, "repos")   # one empty repo per GitHub repo, reused
 STAGE = os.path.join(CACHE, "cloud", ".claude")
@@ -105,28 +125,65 @@ def months(since, until):
         d = nxt
 
 
-def search(since, until):
-    """cloud session id -> {repo, commits, first} from Claude-authored commits."""
-    owner = subprocess.run(["gh", "api", "user", "--jq", ".login"],
-                           capture_output=True, text=True, check=True).stdout.strip()
-    found = {}
+def gh(*args):
+    """`gh api` with a --jq that prints one JSON value per line."""
+    out = subprocess.run(["gh", "api"] + list(args), capture_output=True, text=True, check=True).stdout
+    return [json.loads(line) for line in out.splitlines()]
+
+
+COMMIT = "{repo: $repo, author: .commit.author.name, date: .commit.author.date, message: .commit.message} | tojson"
+
+
+def searched(owner, since, until):
+    """Claude's commits on your repos' default branches, from a GitHub commit search."""
     for a, b in months(since, until):   # the search returns at most 1,000 per query
         q = '"Claude-Session" user:%s author-date:%s..%s' % (owner, a, b)
-        out = subprocess.run(["gh", "api", "-X", "GET", "search/commits", "-f", "q=" + q,
-                              "-f", "per_page=100", "--paginate", "--jq",
-                              ".items[] | {repo: .repository.full_name, author: .commit.author.name,"
-                              " date: .commit.author.date, message: .commit.message} | tojson"],
-                             capture_output=True, text=True, check=True).stdout
-        for line in out.splitlines():
-            c = json.loads(line)
+        yield from gh("-X", "GET", "search/commits", "-f", "q=" + q, "-f", "per_page=100", "--paginate",
+                      "--jq", ".items[] | .repository.full_name as $repo | " + COMMIT)
+
+
+def branched(owner, since, until):
+    """Claude's commits on the claude/* branches of your repos pushed since `since`, not yet on the default branch."""
+    for repo, default in gh("user/repos?affiliation=owner&per_page=100", "--paginate", "--jq",
+                            '.[] | select(.pushed_at >= "%s") | [.full_name, .default_branch] | tojson' % since):
+        try:
+            refs = gh("repos/%s/git/matching-refs/heads/claude/" % repo, "--jq", ".[].ref | tojson")
+            for ref in refs:
+                yield from gh("repos/%s/compare/%s...%s" % (repo, default, ref[len("refs/heads/"):]),
+                              "--jq", '"%s" as $repo | .commits[] | %s' % (repo, COMMIT))
+        except subprocess.CalledProcessError as e:   # an empty repo has no refs to compare
+            print("skipped %s: %s" % (repo, e.stderr.strip()), file=sys.stderr)
+
+
+def gitlabbed(since, until):
+    """Claude's commits on your GitLab projects. Their GitHub repo isn't known."""
+    for c in gitlab.commits(gitlab.projects(gitlab.user(gitlab.USER)["id"]), None, since, until):
+        yield {"repo": None, "author": "Claude" if "Claude" in (c["author"], c["committer"]) else c["author"],
+               "date": c["authored"], "message": c["message"]}
+
+
+def search(since, until):
+    """cloud session id -> {repo, commits, first, via} from Claude's commits."""
+    owner = gh("user", "--jq", ".login | tojson")[0]
+    found = {}
+    for via, commits in (("search", searched(owner, since, until)), ("branch", branched(owner, since, until)),
+                         ("gitlab", gitlabbed(since, until))):
+        for c in commits:
             if c["author"] != "Claude":   # your own commits come from local sessions
                 continue
+            if not since.isoformat() <= c["date"][:10] <= until.isoformat():
+                continue
             for sid in set(_ID.findall(c["message"])):
-                s = found.setdefault(sid, {"repos": {}, "first": c["date"]})
-                s["repos"][c["repo"]] = s["repos"].get(c["repo"], 0) + 1
+                s = found.setdefault(sid, {"repos": {}, "commits": 0, "first": c["date"], "via": []})
+                if c["repo"]:
+                    s["repos"][c["repo"]] = s["repos"].get(c["repo"], 0) + 1
+                s["commits"] += 1
                 s["first"] = min(s["first"], c["date"])
-    return {sid: {"repo": max(s["repos"], key=s["repos"].get), "commits": sum(s["repos"].values()),
-                  "first": s["first"]} for sid, s in found.items()}
+                if via not in s["via"]:
+                    s["via"].append(via)
+    return {sid: {"repo": max(s["repos"], key=s["repos"].get) if s["repos"] else None,
+                  "commits": s["commits"], "first": s["first"], "via": "+".join(s["via"])}
+            for sid, s in found.items()}
 
 
 def known():
@@ -244,32 +301,98 @@ def teleport(sid, cwd, log):
     return arrived(cwd, start), start, question
 
 
-def stage(sid, repo, src, clone_dir, start):
-    """Copy the transcript to the cloud machine's folder: trimmed, cwd mapped, tagged."""
-    local = os.path.join(CODE, repo.split("/")[-1])
-    cut = datetime.datetime.fromtimestamp(start - 60, datetime.timezone.utc)
+def read(src, cut=None):
+    """A transcript's records (gzipped or not), minus any at or after `cut`."""
     kept = []
-    for line in open(src, encoding="utf-8"):
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        t = parse_ts(r.get("timestamp"))
-        if t and t >= cut:
-            continue   # teleport's own records: mostly at the end, sometimes first
+    with (gzip.open if src.endswith(".gz") else open)(src, "rt", encoding="utf-8") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            t = parse_ts(r.get("timestamp"))
+            if cut and t and t >= cut:
+                continue   # teleport's own records: mostly at the end, sometimes first
+            kept.append(r)
+    return kept
+
+
+def truncated(records):
+    """Whether a transcript starts partway through the session.
+
+    Its first message answers one that isn't there (teleport keeps the last
+    replies before a compaction, then the boundary), or a compaction comes
+    before any reply.
+    """
+    ids = {r.get("uuid") for r in records}
+    first = next((r for r in records if "parentUuid" in r), {})
+    if first.get("parentUuid") and first["parentUuid"] not in ids:
+        return True
+    for r in records:
+        if r.get("type") == "assistant":
+            return False
+        content = (r.get("message") or {}).get("content")
+        if (r.get("subtype") == "compact_boundary" or r.get("isCompactSummary")
+                or isinstance(content, str) and content.startswith("This session is being continued")):
+            return True
+    return False
+
+
+def started(path):
+    """When a staged transcript starts: its cloud-session record's timestamp."""
+    with open(path, encoding="utf-8") as f:
+        return json.loads(f.readline()).get("timestamp") or ""
+
+
+def stage(sid, repo, kept, clone_dir):
+    """Write the records to the cloud machine's folder, cwd mapped, tagged.
+
+    Returns the path, the prompts kept, and whether a staged copy that starts
+    earlier was kept instead: a later start means a truncated download.
+    """
+    local = os.path.join(CODE, repo.split("/")[-1])
+    for r in kept:
         if isinstance(r.get("cwd"), str) and r["cwd"].startswith(clone_dir):
             r["cwd"] = local + r["cwd"][len(clone_dir):]
-        kept.append(r)
-    first = next((r["timestamp"] for r in kept if r.get("timestamp")), iso(cut))
+    first = next((r["timestamp"] for r in kept if r.get("timestamp")), iso(now()))
+    prompts = sum(1 for r in kept if r.get("type") == "user" and (r.get("origin") or {}).get("kind") == "human")
+    dst = os.path.join(STAGE, "projects", mangle(local), "session_%s.jsonl" % sid)
+    have = os.path.exists(dst) and parse_ts(started(dst))
+    if have and have < parse_ts(first):
+        return dst, prompts, True
     head = {"type": "cloud-session", "timestamp": first, "url": "https://claude.ai/code/session_" + sid,
             "repo": repo, "fetched": iso(now())}
-    dst = os.path.join(STAGE, "projects", mangle(local), "session_%s.jsonl" % sid)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     with open(dst + ".tmp", "w", encoding="utf-8") as f:
         for r in [head] + kept:
             f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
     os.replace(dst + ".tmp", dst)
-    return dst, sum(1 for r in kept if r.get("type") == "user" and (r.get("origin") or {}).get("kind") == "human")
+    return dst, prompts, False
+
+
+def archive():
+    """File what's staged into logs/cloud and rebuild the index."""
+    subprocess.run([sys.executable, os.path.join(HERE, "ailog.py"), "--machine", "cloud",
+                    "--claude-dir", STAGE, "--no-codex", "-q"], check=False)
+    subprocess.run([sys.executable, os.path.join(HERE, "index.py")], check=False)
+
+
+def import_(path, sid, repo):
+    """File a transcript exported by hand from the cloud machine, where it ran in /home/user/<repo>."""
+    records = read(path)
+    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    dst, prompts, kept = stage(sid, repo, records, "/home/user/" + repo.split("/")[-1])
+    status = "kept-existing" if kept else "truncated" if truncated(records) else "imported"
+    note(session=sid, repo=repo, status=status, prompts=prompts, source=os.path.abspath(path), sha256=digest, file=dst)
+    print("%s  session_%s  %s  %d prompts  sha256 %s" % (status, sid, repo, prompts, digest))
+    if kept:
+        print("WARNING session_%s: the copy already staged starts earlier than this file; kept it" % sid,
+              file=sys.stderr)
+        return 1
+    if status == "truncated":
+        print("WARNING session_%s: this file also starts at a compaction" % sid, file=sys.stderr)
+    archive()
+    return 0
 
 
 def note(**kw):
@@ -287,34 +410,40 @@ def main():
     ap.add_argument("--repo", help="owner/name; with --month or --since, only this repo")
     ap.add_argument("--list", action="store_true", help="list the missing sessions and stop")
     ap.add_argument("--limit", type=int, help="fetch at most this many")
+    ap.add_argument("--import", dest="import_", metavar="FILE",
+                    help="file a transcript (.jsonl or .jsonl.gz) exported by hand; needs --session and --repo")
     a = ap.parse_args()
 
+    if a.import_:
+        if not (a.session and a.repo):
+            ap.error("--import needs --session and --repo")
+        return import_(a.import_, a.session.split("_")[-1], a.repo)
     if a.session:
         if not a.repo:
             ap.error("--session needs --repo")
-        todo = {a.session.split("_")[-1]: {"repo": a.repo, "commits": None, "first": None}}
+        todo = {a.session.split("_")[-1]: {"repo": a.repo, "commits": None, "first": None, "via": "given"}}
     else:
-        if a.month:
-            since = datetime.date.fromisoformat(a.month + "-01")
-            until = (since + datetime.timedelta(days=32)).replace(day=1) - datetime.timedelta(days=1)
-        elif a.since:
-            since = datetime.date.fromisoformat(a.since)
-            until = datetime.date.fromisoformat(a.until) if a.until else datetime.date.today()
-        else:
+        if not (a.month or a.since):
             ap.error("give --month, --since or --session")
+        since, until = gitlab.period(a)
         have = known()
         todo = {sid: s for sid, s in search(since, until).items()
                 if sid not in have and (not a.repo or s["repo"] == a.repo)}
     todo = dict(sorted(todo.items(), key=lambda kv: kv[1]["first"] or ""))
     print("%d cloud sessions to fetch" % len(todo), flush=True)
     for sid, s in todo.items():
-        print("  %s  %-28s %s commits  session_%s" % ((s["first"] or "")[:10], s["repo"], s["commits"], sid))
+        print("  %s  %-28s %s commits  via %-13s session_%s" % (
+            (s["first"] or "")[:10], s["repo"] or "?", s["commits"], s["via"], sid))
     if a.list or not todo:
         return 0
 
     done = failed = 0
     for sid, s in list(todo.items())[:a.limit]:
         repo = s["repo"]
+        if not repo:
+            print("skipped session_%s: found only on GitLab, so its GitHub repo is unknown; "
+                  "rerun with --session %s --repo <owner/name>" % (sid, sid), file=sys.stderr)
+            continue
         try:
             cdir = stub(repo)
             os.makedirs(os.path.join(CACHE, "logs"), exist_ok=True)
@@ -324,7 +453,9 @@ def main():
                 raise RuntimeError("no transcript arrived%s; see %s" % (
                     " (stopped at a prompt: %s)" % question if question else "",
                     os.path.join(CACHE, "logs", "session_%s.log" % sid)))
-            dst, prompts = stage(sid, repo, src, cdir, start)
+            records = read(src, datetime.datetime.fromtimestamp(start - 60, datetime.timezone.utc))
+            short = truncated(records)
+            dst, prompts, kept = stage(sid, repo, records, cdir)
             # The download now lives in the archive; don't let the daily run
             # file it a second time under the empty repo's folder.
             subprocess.run(["trash", src] + glob.glob(os.path.splitext(src)[0]), check=False)
@@ -332,18 +463,22 @@ def main():
                 os.rmdir(os.path.dirname(src))   # only if now empty
             except OSError:
                 pass
-            note(session=sid, repo=repo, status="ok", prompts=prompts, file=dst)
-            print("ok      session_%s  %s  %d prompts" % (sid, repo, prompts), flush=True)
-            done += 1
+            status = "truncated" if short else "ok"
+            note(session=sid, repo=repo, status=status, prompts=prompts, file=dst, keptExisting=kept)
+            print("%-7s session_%s  %s  %d prompts" % (status, sid, repo, prompts), flush=True)
+            if short:
+                print("WARNING session_%s: teleport returned only what followed a compaction; %s. "
+                      "Export it by hand (README) and file it with --import." % (
+                          sid, "kept the copy already staged, which starts earlier" if kept
+                          else "filed what came"), file=sys.stderr)
+            done += not kept
         except Exception as e:   # one bad session shouldn't stop the run
             note(session=sid, repo=repo, status="failed", error=str(e))
             print("FAILED  session_%s  %s: %s" % (sid, repo, e), file=sys.stderr)
             failed += 1
 
     if done:
-        subprocess.run([sys.executable, os.path.join(HERE, "ailog.py"), "--machine", "cloud",
-                        "--claude-dir", STAGE, "--no-codex", "-q"], check=False)
-        subprocess.run([sys.executable, os.path.join(HERE, "index.py")], check=False)
+        archive()
     print("%d fetched, %d failed" % (done, failed))
     return 1 if failed else 0
 
