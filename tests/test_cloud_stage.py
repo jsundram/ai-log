@@ -60,6 +60,11 @@ class StageTest(unittest.TestCase):
         self.assertEqual(outcome, "kept")
         self.assertEqual(len(self.uuids(path)), 7)
 
+    def test_a_session_that_ran_above_its_repo(self):
+        path, _, _ = self.stage([rec("a", 1, cwd="/home/user"), rec("b", 2, cwd="/home/user/other")])
+        cwds = [json.loads(l).get("cwd") for l in open(path, encoding="utf-8")][1:]
+        self.assertEqual(cwds, [os.path.join(cloud.CODE, "repo"), "/home/user/other"])
+
     def test_same_start_is_replaced_or_unchanged(self):
         path, _, _ = self.stage([rec("a", 1), rec("b", 2)])
         self.assertEqual(self.stage([rec("a", 1), rec("b", 2)])[2], "unchanged")

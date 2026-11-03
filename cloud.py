@@ -399,6 +399,8 @@ def stage(sid, repo, kept, clone_dir):
     for r in kept:
         if isinstance(r.get("cwd"), str) and r["cwd"].startswith(clone_dir):
             r["cwd"] = local + r["cwd"][len(clone_dir):]
+        elif r.get("cwd") == os.path.dirname(clone_dir):   # a session can start in /home/user, above its repo
+            r["cwd"] = local
     first = next((r["timestamp"] for r in kept if r.get("timestamp")), iso(now()))
     prompts = sum(1 for r in kept if r.get("type") == "user" and (r.get("origin") or {}).get("kind") == "human")
     dst = os.path.join(STAGE, "projects", mangle(local), "session_%s.jsonl" % sid)
