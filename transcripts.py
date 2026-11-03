@@ -62,7 +62,7 @@ def install(repo):
     """Add the hook to a checkout and commit just its files."""
     if not os.path.exists(CERT):
         sys.exit("no %s: run `transcripts.py key` first" % CERT)
-    if not os.path.isdir(os.path.join(repo, ".git")):
+    if not os.path.exists(os.path.join(repo, ".git")):   # a folder, or a file in a worktree
         sys.exit("%s isn't a git checkout" % repo)
     dst = os.path.join(repo, ".claude", "ai-log")
     os.makedirs(dst, exist_ok=True)
