@@ -19,8 +19,10 @@ line. Each file is merged with what's already there, keyed by id, so
 rerunning, or running an overlapping period, is safe; a later fetch of the
 same merge request replaces the earlier one.
 
-Set GITLAB_TOKEN (a personal access token with read_api) to include private
-projects. It's sent only to gitlab.com and never printed.
+A personal access token with the read_api scope adds private projects and
+lifts the hourly limit for unauthenticated use, which a few runs can use up.
+Put it in ~/.config/ai-log/gitlab-token (or GITLAB_TOKEN). It's sent only to
+gitlab.com and never printed.
 """
 
 import argparse
@@ -36,11 +38,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "logs", "gitlab")
 API = "https://gitlab.com/api/v4"
 USER = "jsundram"
+TOKEN = os.path.expanduser("~/.config/ai-log/gitlab-token")
+
+
+def token():
+    """GITLAB_TOKEN, or the token in ~/.config/ai-log/gitlab-token, or None."""
+    if os.environ.get("GITLAB_TOKEN"):
+        return os.environ["GITLAB_TOKEN"]
+    try:
+        return open(TOKEN, encoding="utf-8").read().strip() or None
+    except OSError:
+        return None
 
 
 def get(path, **params):
     """Every page of a GitLab API list (or the one object), following x-next-page."""
-    headers = {"PRIVATE-TOKEN": os.environ["GITLAB_TOKEN"]} if os.environ.get("GITLAB_TOKEN") else {}
+    t = token()
+    headers = {"PRIVATE-TOKEN": t} if t else {}
     params.setdefault("per_page", 100)
     out, page = [], "1"
     while page:
@@ -53,7 +67,7 @@ def get(path, **params):
             except urllib.error.HTTPError as e:
                 wait = int(e.headers.get("Retry-After") or 30)
                 if e.code == 429 and wait > 60:   # the hourly limit, not a burst: don't sit out the hour
-                    raise RuntimeError("GitLab's rate limit is used up until %s; try then, or set GITLAB_TOKEN"
+                    raise RuntimeError("GitLab's rate limit is used up until %s; try then, or add a token (see gitlab.py)"
                                        % e.headers.get("RateLimit-ResetTime", "later")) from None
                 if e.code != 429 or attempt == 4:
                     raise RuntimeError("GitLab %s for %s" % (e.code, path)) from None

@@ -143,6 +143,32 @@ the import is done. `--import` stages the file the way a teleport is staged
 `~/Dropbox/Code/<repo>`), logs it in `teleport.jsonl` with its sha256, and
 runs `ailog.py` and `index.py`.
 
+To avoid all that, a cloud session can push its own transcript. A repo
+needs it set up once, since a cloud session runs hooks only from its repo's
+committed `.claude/settings.json` (and not in a project thread of several
+repos):
+
+```sh
+python3 transcripts.py key                                  # once per Mac; back up the key
+python3 transcripts.py status                               # which repos have it
+python3 transcripts.py install ~/Dropbox/Code/<repo> ...    # commits the hook; then push
+```
+
+After each reply and at the end, the hook (`hook/transcript.sh`, installed
+as `.claude/ai-log/transcript.sh`) gzips the transcript, encrypts it to the
+certificate committed beside it, and force-pushes it to the branch
+`transcripts/<cloud session id>`: one commit with no history, `[skip ci]`
+in its message. Only the key in `~/.config/ai-log/transcripts.key` (outside
+Dropbox and git) can decrypt it, so it's safe on a public repo. The hook does
+nothing outside a cloud session, never pushes anything unencrypted (with no
+openssl on the cloud machine it pushes nothing; its log is
+`/tmp/ai-log-transcript.log` there), and always exits 0. `cloud.py` fetches
+every `transcripts/*` branch pushed in the period, even for a session it has
+already, decrypts it, and files it in place of a teleport; a copy that
+hasn't changed is left alone. It names the repos whose sessions still need
+teleport and lack the hook. The branches stay until you delete them; the
+cloud's GitHub proxy can't delete branches.
+
 GitLab work (merge requests from a fork, say) isn't on GitHub at all.
 `gitlab.py` keeps its facts, from the public API:
 
@@ -156,8 +182,10 @@ from), `merge_requests.jsonl` (the ones you opened, anywhere),
 `events.jsonl` (pushes, comments, MRs opened and merged) and
 `commits.jsonl` (commits on your projects by you or Claude, with their
 branches; a fork's upstream commits are left out). Each is merged by id, so
-rerunning is safe. Set `GITLAB_TOKEN` (read_api) to include private
-projects; it's never printed.
+rerunning is safe. A personal access token with the `read_api` scope, in
+`~/.config/ai-log/gitlab-token` (or `GITLAB_TOKEN`), adds private projects
+and lifts the hourly limit for unauthenticated use, which a few runs can use
+up. It's never printed.
 
 `--machine`, `--claude-dir` and `--codex-dir` point it elsewhere, e.g. at a
 backup: `--machine dymaxion --claude-dir ~/Dropbox/Code/settings/dymaxion.backup/.claude --no-codex`.

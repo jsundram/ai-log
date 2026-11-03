@@ -78,6 +78,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import gitlab  # noqa: E402
+import transcripts  # noqa: E402
 
 CACHE = os.path.expanduser("~/.cache/ai-log")
 CLONES = os.path.join(CACHE, "repos")   # one empty repo per GitHub repo, reused
@@ -142,10 +143,46 @@ def searched(owner, since, until):
                       "--jq", ".items[] | .repository.full_name as $repo | " + COMMIT)
 
 
+def repos(since):
+    """[full name, default branch] of your GitHub repos pushed since `since`."""
+    return gh("user/repos?affiliation=owner&per_page=100", "--paginate", "--jq",
+              '.[] | select(.pushed_at >= "%s") | [.full_name, .default_branch] | tojson' % since)
+
+
+def pushed(since, until):
+    """Transcripts the hook pushed (see transcripts.py): session id -> {repo, sha, date}, by the push's date."""
+    found = {}
+    for repo, _ in repos(since):
+        try:
+            refs = gh("repos/%s/git/matching-refs/heads/transcripts/" % repo, "--jq", ".[] | [.ref, .object.sha] | tojson")
+        except subprocess.CalledProcessError:   # an empty repo
+            continue
+        for ref, sha in refs:
+            date = gh("repos/%s/git/commits/%s" % (repo, sha), "--jq", ".committer.date | tojson")[0]
+            name = ref.rsplit("/", 1)[-1]
+            if since.isoformat() <= date[:10] <= until.isoformat() and name.startswith("cse_"):
+                found[name[len("cse_"):]] = {"repo": repo, "sha": sha, "date": date}
+    return found
+
+
+def fetch_pushed(sid, s):
+    """A pushed transcript's records: its one file, decrypted with the key and gunzipped."""
+    blob = gh("repos/%s/git/trees/%s" % (s["repo"], s["sha"]), "--jq", ".tree[0].sha | tojson")[0]
+    raw = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw",
+                          "repos/%s/git/blobs/%s" % (s["repo"], blob)], capture_output=True, check=True).stdout
+    plain = subprocess.run(["openssl", "cms", "-decrypt", "-binary", "-inform", "DER",
+                            "-inkey", transcripts.KEY, "-recip", transcripts.CERT],
+                           input=raw, capture_output=True, check=True).stdout
+    path = os.path.join(CACHE, "pushed", "session_%s.jsonl.gz" % sid)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(plain)
+    return read(path)
+
+
 def branched(owner, since, until):
     """Claude's commits on the claude/* branches of your repos pushed since `since`, not yet on the default branch."""
-    for repo, default in gh("user/repos?affiliation=owner&per_page=100", "--paginate", "--jq",
-                            '.[] | select(.pushed_at >= "%s") | [.full_name, .default_branch] | tojson' % since):
+    for repo, default in repos(since):
         try:
             refs = gh("repos/%s/git/matching-refs/heads/claude/" % repo, "--jq", ".[].ref | tojson")
             for ref in refs:
@@ -343,17 +380,16 @@ def truncated(records):
     return False
 
 
-def started(path):
-    """When a staged transcript starts: its cloud-session record's timestamp."""
-    with open(path, encoding="utf-8") as f:
-        return json.loads(f.readline()).get("timestamp") or ""
+def line(r):
+    return json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def stage(sid, repo, kept, clone_dir):
     """Write the records to the cloud machine's folder, cwd mapped, tagged.
 
-    Returns the path, the prompts kept, and whether a staged copy that starts
-    earlier was kept instead: a later start means a truncated download.
+    Returns the path, the prompts kept, and what happened: "written",
+    "unchanged", or "kept" when a staged copy that starts earlier was kept
+    instead, since a later start means a truncated download.
     """
     local = os.path.join(CODE, repo.split("/")[-1])
     for r in kept:
@@ -362,17 +398,21 @@ def stage(sid, repo, kept, clone_dir):
     first = next((r["timestamp"] for r in kept if r.get("timestamp")), iso(now()))
     prompts = sum(1 for r in kept if r.get("type") == "user" and (r.get("origin") or {}).get("kind") == "human")
     dst = os.path.join(STAGE, "projects", mangle(local), "session_%s.jsonl" % sid)
-    have = os.path.exists(dst) and parse_ts(started(dst))
-    if have and have < parse_ts(first):
-        return dst, prompts, True
+    lines = [line(r) for r in kept]
+    if os.path.exists(dst):
+        with open(dst, encoding="utf-8") as f:
+            have = parse_ts(json.loads(f.readline()).get("timestamp") or "")
+            if have and have < parse_ts(first):
+                return dst, prompts, "kept"
+            if f.readlines() == lines:
+                return dst, prompts, "unchanged"
     head = {"type": "cloud-session", "timestamp": first, "url": "https://claude.ai/code/session_" + sid,
             "repo": repo, "fetched": iso(now())}
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     with open(dst + ".tmp", "w", encoding="utf-8") as f:
-        for r in [head] + kept:
-            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.writelines([line(head)] + lines)
     os.replace(dst + ".tmp", dst)
-    return dst, prompts, False
+    return dst, prompts, "written"
 
 
 def archive():
@@ -386,7 +426,8 @@ def import_(path, sid, repo):
     """File a transcript exported by hand from the cloud machine, where it ran in /home/user/<repo>."""
     records = read(path)
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
-    dst, prompts, kept = stage(sid, repo, records, "/home/user/" + repo.split("/")[-1])
+    dst, prompts, outcome = stage(sid, repo, records, "/home/user/" + repo.split("/")[-1])
+    kept = outcome == "kept"
     status = "kept-existing" if kept else "truncated" if truncated(records) else "imported"
     note(session=sid, repo=repo, status=status, prompts=prompts, source=os.path.abspath(path), sha256=digest, file=dst)
     print("%s  session_%s  %s  %d prompts  sha256 %s" % (status, sid, repo, prompts, digest))
@@ -427,22 +468,45 @@ def main():
         if not a.repo:
             ap.error("--session needs --repo")
         todo = {a.session.split("_")[-1]: {"repo": a.repo, "commits": None, "first": None, "via": "given"}}
+        hooked = {}
     else:
         if not (a.month or a.since):
             ap.error("give --month, --since or --session")
         since, until = gitlab.period(a)
         have = known()
+        # A pushed transcript is fetched every time: the session may have
+        # gone on since. stage() skips it if nothing changed.
+        hooked = {sid: s for sid, s in pushed(since, until).items() if not a.repo or s["repo"] == a.repo}
         todo = {sid: s for sid, s in search(since, until).items()
-                if sid not in have and (not a.repo or s["repo"] == a.repo)}
+                if sid not in have and sid not in hooked and (not a.repo or s["repo"] == a.repo)}
     todo = dict(sorted(todo.items(), key=lambda kv: kv[1]["first"] or ""))
-    print("%d cloud sessions to fetch" % len(todo), flush=True)
+    if hooked:
+        print("%d pushed transcripts" % len(hooked), flush=True)
+        for sid, s in hooked.items():
+            print("  %s  %-28s pushed  session_%s" % (s["date"][:10], s["repo"], sid))
+    print("%d cloud sessions to teleport" % len(todo), flush=True)
     for sid, s in todo.items():
         print("  %s  %-28s %s commits  via %-13s session_%s" % (
             (s["first"] or "")[:10], s["repo"] or "?", s["commits"], s["via"], sid))
-    if a.list or not todo:
+    bare = sorted({s["repo"] for s in todo.values() if s["repo"] and not transcripts.installed(s["repo"])})
+    if bare:
+        print("no transcript hook in %s: see transcripts.py" % ", ".join(bare), file=sys.stderr)
+    if a.list:
         return 0
 
     done = failed = 0
+    for sid, s in hooked.items():
+        try:
+            dst, prompts, outcome = stage(sid, s["repo"], fetch_pushed(sid, s), "/home/user/" + s["repo"].split("/")[-1])
+            if outcome != "unchanged":
+                note(session=sid, repo=s["repo"], status="pushed" if outcome == "written" else "kept-existing",
+                     prompts=prompts, pushedAt=s["date"], file=dst)
+            print("%-9s session_%s  %s  %d prompts" % (outcome, sid, s["repo"], prompts), flush=True)
+            done += outcome == "written"
+        except Exception as e:
+            note(session=sid, repo=s["repo"], status="failed", error=str(e))
+            print("FAILED  session_%s  %s: %s" % (sid, s["repo"], e), file=sys.stderr)
+            failed += 1
     for sid, s in list(todo.items())[:a.limit]:
         repo = s["repo"]
         if not repo:
@@ -460,7 +524,8 @@ def main():
                     os.path.join(CACHE, "logs", "session_%s.log" % sid)))
             records = read(src, datetime.datetime.fromtimestamp(start - 60, datetime.timezone.utc))
             short = truncated(records)
-            dst, prompts, kept = stage(sid, repo, records, cdir)
+            dst, prompts, outcome = stage(sid, repo, records, cdir)
+            kept = outcome == "kept"
             # The download now lives in the archive; don't let the daily run
             # file it a second time under the empty repo's folder.
             subprocess.run(["trash", src] + glob.glob(os.path.splitext(src)[0]), check=False)
