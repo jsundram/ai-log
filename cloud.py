@@ -157,7 +157,12 @@ def branched(owner, since, until):
 
 def gitlabbed(since, until):
     """Claude's commits on your GitLab projects. Their GitHub repo isn't known."""
-    for c in gitlab.commits(gitlab.projects(gitlab.user(gitlab.USER)["id"]), None, since, until):
+    try:
+        found = gitlab.commits(gitlab.projects(gitlab.user(gitlab.USER)["id"]), None, since, until)
+    except (RuntimeError, OSError) as e:   # GitLab being unreachable shouldn't stop the GitHub search
+        print("skipped GitLab: %s" % e, file=sys.stderr)
+        return
+    for c in found:
         yield {"repo": None, "author": "Claude" if "Claude" in (c["author"], c["committer"]) else c["author"],
                "date": c["authored"], "message": c["message"]}
 

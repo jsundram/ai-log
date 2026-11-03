@@ -51,9 +51,13 @@ def get(path, **params):
                     data, page = json.load(r), r.headers.get("x-next-page")
                 break
             except urllib.error.HTTPError as e:
+                wait = int(e.headers.get("Retry-After") or 30)
+                if e.code == 429 and wait > 60:   # the hourly limit, not a burst: don't sit out the hour
+                    raise RuntimeError("GitLab's rate limit is used up until %s; try then, or set GITLAB_TOKEN"
+                                       % e.headers.get("RateLimit-ResetTime", "later")) from None
                 if e.code != 429 or attempt == 4:
                     raise RuntimeError("GitLab %s for %s" % (e.code, path)) from None
-                time.sleep(int(e.headers.get("Retry-After") or 30))
+                time.sleep(wait)
         if not isinstance(data, list):
             return data
         out += data
