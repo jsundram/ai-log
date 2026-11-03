@@ -79,7 +79,8 @@ def install(repo):
         json.dump(settings, f, indent=2)
         f.write("\n")
     files = [".claude/ai-log/transcript.sh", ".claude/ai-log/transcripts.pem", ".claude/settings.json"]
-    subprocess.run(["git", "-C", repo, "add"] + files, check=True)
+    # -f: a repo that ignores .claude still needs these committed for the cloud to see them
+    subprocess.run(["git", "-C", repo, "add", "-f"] + files, check=True)
     if subprocess.run(["git", "-C", repo, "diff", "--cached", "--quiet", "--"] + files).returncode == 0:
         print("%s: already installed" % repo)
         return
