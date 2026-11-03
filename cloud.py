@@ -416,10 +416,32 @@ def stage(sid, repo, kept, clone_dir):
 
 
 def archive():
-    """File what's staged into logs/cloud and rebuild the index."""
-    subprocess.run([sys.executable, os.path.join(HERE, "ailog.py"), "--machine", "cloud",
-                    "--claude-dir", STAGE, "--no-codex", "-q"], check=False)
+    """File what's staged into logs/cloud and rebuild the index; whether the filing succeeded."""
+    ok = subprocess.run([sys.executable, os.path.join(HERE, "ailog.py"), "--machine", "cloud",
+                         "--claude-dir", STAGE, "--no-codex", "-q"], check=False).returncode == 0
     subprocess.run([sys.executable, os.path.join(HERE, "index.py")], check=False)
+    return ok
+
+
+def archived(dst):
+    """Whether ailog.py filed this very version of the staged transcript, skeleton and full copy:
+    its state names each file's size and mtime as of the run that filed it."""
+    try:
+        state = json.load(open(os.path.join(HERE, "logs", "cloud", ".state.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    st = os.stat(dst)
+    rel = "claude/" + os.path.relpath(dst, STAGE)
+    full = os.path.join(HERE, "logs", "cloud", "full", rel[:-len(".jsonl")] + ".jsonl.zst")
+    return state.get(rel) == state.get("full/" + rel) == [st.st_size, st.st_mtime_ns] and os.path.exists(full)
+
+
+def prune(repo, sid, sha):
+    """Delete a pushed transcript's branch, but only if it still points at the commit archived:
+    if the session pushed again since, git refuses, and the next run fetches the newer one."""
+    ref = "refs/heads/transcripts/cse_" + sid
+    subprocess.run(["git", "-C", stub(repo), "push", "-q", "--force-with-lease=%s:%s" % (ref, sha),
+                    "origin", ":" + ref], check=True, capture_output=True, text=True)
 
 
 def import_(path, sid, repo):
@@ -495,6 +517,7 @@ def main():
         return 0
 
     done = failed = 0
+    filed = []   # pushed transcripts now staged, whose branches can go once they're archived
     for sid, s in hooked.items():
         try:
             dst, prompts, outcome = stage(sid, s["repo"], fetch_pushed(sid, s), "/home/user/" + s["repo"].split("/")[-1])
@@ -503,6 +526,8 @@ def main():
                      prompts=prompts, pushedAt=s["date"], file=dst)
             print("%-9s session_%s  %s  %d prompts" % (outcome, sid, s["repo"], prompts), flush=True)
             done += outcome == "written"
+            if outcome != "kept":
+                filed.append((sid, s, dst))
         except Exception as e:
             note(session=sid, repo=s["repo"], status="failed", error=str(e))
             print("FAILED  session_%s  %s: %s" % (sid, s["repo"], e), file=sys.stderr)
@@ -547,8 +572,17 @@ def main():
             print("FAILED  session_%s  %s: %s" % (sid, repo, e), file=sys.stderr)
             failed += 1
 
-    if done:
-        archive()
+    ok = archive() if done else True
+    for sid, s, dst in filed:
+        if not (ok and archived(dst)):
+            print("kept branch transcripts/cse_%s: not archived yet" % sid, file=sys.stderr)
+            continue
+        try:
+            prune(s["repo"], sid, s["sha"])
+            note(session=sid, repo=s["repo"], status="branch-deleted", sha=s["sha"])
+            print("deleted branch transcripts/cse_%s  %s (archived)" % (sid, s["repo"]), flush=True)
+        except subprocess.CalledProcessError as e:
+            print("kept branch transcripts/cse_%s: %s" % (sid, e.stderr.strip()), file=sys.stderr)
     print("%d fetched, %d failed" % (done, failed))
     return 1 if failed else 0
 

@@ -166,8 +166,13 @@ openssl on the cloud machine it pushes nothing; its log is
 every `transcripts/*` branch pushed in the period, even for a session it has
 already, decrypts it, and files it in place of a teleport; a copy that
 hasn't changed is left alone. It names the repos whose sessions still need
-teleport and lack the hook. The branches stay until you delete them; the
-cloud's GitHub proxy can't delete branches.
+teleport and lack the hook. Once `ailog.py` has filed a transcript (its
+state names the very size and mtime of the staged copy, skeleton and full
+archive both), `cloud.py` deletes the branch, but only if it still points
+at the commit it fetched: if the session pushed again meanwhile, git refuses
+and the next run fetches the newer one. A session that goes on after its
+branch is deleted pushes a new one. (The cloud's GitHub proxy can't delete
+branches, so the hook can't clean up after itself.)
 
 GitLab work (merge requests from a fork, say) isn't on GitHub at all.
 `gitlab.py` keeps its facts, from the public API:
