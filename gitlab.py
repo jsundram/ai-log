@@ -27,6 +27,7 @@ gitlab.com and never printed.
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import sys
@@ -72,6 +73,10 @@ def get(path, **params):
                 if e.code != 429 or attempt == 4:
                     raise RuntimeError("GitLab %s for %s" % (e.code, path)) from None
                 time.sleep(wait)
+            except (http.client.IncompleteRead, urllib.error.URLError, TimeoutError) as e:   # a dropped connection
+                if attempt == 4:
+                    raise RuntimeError("GitLab unreachable for %s: %s" % (path, e)) from None
+                time.sleep(5)
         if not isinstance(data, list):
             return data
         out += data
