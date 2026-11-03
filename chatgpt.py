@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
-"""File a ChatGPT data export into logs/chatgpt/.
+"""File ChatGPT chats into logs/chatgpt/, from the data export or a browser capture.
 
-    python3 chatgpt.py ~/Downloads/<…>.zip
+    python3 chatgpt.py ~/Downloads/<…>.zip                          # the data export
+    python3 chatgpt.py ~/Downloads/chatgpt-browser-2026-10.json     # chatgpt-export.js's capture
+    python3 chatgpt.py --keep-only <capture>.json                   # keep a capture, merge nothing
 
 Ask for the export at chatgpt.com → Settings → Data controls → Export data.
-The email links to one zip; download it and run this on it. It writes:
+The email links to one zip, days later; download it and run this on it. A
+browser capture (see chatgpt-export.js and the README) gets a month's chats
+the same day: each chat's full tree, which is the export's shape, plus its
+paged messages, some of which (tool calls and results) the tree and the
+export leave out.
 
-    logs/chatgpt/conversations/<id>.json   one chat each, as exported
+Both are merged into the same files, by id, and neither ever discards what
+the other supplied: nodes are united, a parent is never replaced, the newer
+copy of a message is kept and a differing older one goes to ai_log.variants,
+and messages outside the tree go to ai_log.extra with the parent their own
+metadata names. ai_log also lists each chat's sources (export date, capture
+time) and which kind of source supplied each message. Rerunning either is
+safe. A capture is kept, compressed, in logs/chatgpt/browser/ and listed in
+captures.jsonl. It writes:
+
+    logs/chatgpt/conversations/<id>.json   one chat each, shaped as exported, plus ai_log
+    logs/chatgpt/browser/<time>-<sha>.json.zst, captures.jsonl
+                                           each browser capture, raw, and a line about it
     logs/chatgpt/files.jsonl               a line per file in the export: its name,
                                            the chats that use it, and where it's kept
     logs/chatgpt/templates.json            each project and custom GPT your chats ran
@@ -17,8 +34,8 @@ The email links to one zip; download it and run this on it. It writes:
                                            zips, ChatGPT sites, the library and
                                            share lists
 
-Each export is a full snapshot. A later one replaces the chats it holds and
-adds its own archive; nothing is deleted. Images are lossy like full.py's
+Each export is a full snapshot and adds its own archive; nothing is
+deleted. A capture has no files: attachments come from the export. Images are lossy like full.py's
 (AVIF q50, long edge at most 1600 px). Audio and video are listed in
 files.jsonl but not kept: they're your own recordings, uploaded from
 elsewhere, and one is 200 MB.
@@ -78,8 +95,149 @@ def kind(head):
     return "file"
 
 
-def file_chats(z, names):
-    """Each chat, filed; returns {file id: [chat ids that point at it]}."""
+# On a tie, the browser's copy: the export trims messages (no status, weight,
+# channel, update_time, most metadata) and links its tree around hidden steps.
+RANK = {"export": 0, "browser": 1}
+
+
+def stamp(m):
+    """When a message was last written, for choosing between two copies of it."""
+    return (m or {}).get("update_time") or (m or {}).get("create_time") or 0
+
+
+def union(a, b):
+    """a, with the fields only b has added, recursively; a's value wins where both have one."""
+    if not (isinstance(a, dict) and isinstance(b, dict)):
+        return a
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = union(a[k], v) if k in a else v
+    return out
+
+
+def contradicts(a, b):
+    """Whether a holds a value b doesn't (b being a's union with another copy)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return any(contradicts(v, b.get(k)) for k, v in a.items())
+    return a != b
+
+
+def merge(old, new, source, extra=()):
+    """One chat from two sources, keeping everything either supplied.
+
+    `old` is the filed chat (or None), `new` the incoming one, both shaped like
+    the data export: chat fields plus `mapping`, the tree of nodes {id,
+    message, parent, children}. The export trims both messages and tree, so:
+
+    - Two copies of a message are combined field by field. Where they
+      disagree, the newer (update_time, else create_time) wins, the browser's
+      on a tie, and the other copy goes to ai_log.variants.
+    - Links come from the newest tree, the browser's on a tie (ai_log.tree
+      says whose); a link it overrides goes to ai_log.otherParents. A node
+      only one tree has keeps its own parent, and children are rebuilt from
+      the parents, so the tree stays a tree.
+    - `extra` are the source's messages apart from its tree (the browser's
+      paged history). One the tree has is another copy of it, combined as
+      above. One it lacks (tool calls the tree leaves out) goes to
+      ai_log.extra with the parent its metadata names, never into the tree,
+      and moves into it if a later tree holds it.
+
+    ai_log also lists the sources and, per message, which kinds of source
+    supplied it. The result doesn't depend on the order of merging, and
+    merging the same input again changes nothing.
+    """
+    kind = source["kind"]
+    if old is None:
+        old = {"mapping": {}, "ai_log": {"sources": [], "tree": None, "seen": {}, "extra": {}, "variants": {}}}
+    elif "ai_log" not in old:   # filed by chatgpt.py before sources were kept: an export
+        old = dict(old, ai_log={"sources": [{"kind": "export", "date": None}], "extra": {}, "variants": {},
+                                "tree": {"kind": "export", "update_time": old.get("update_time")},
+                                "seen": {n["message"]["id"]: ["export"] for n in old.get("mapping", {}).values()
+                                         if n.get("message")}})
+    log = json.loads(json.dumps(old["ai_log"]))
+    mine = log["tree"] or {"kind": kind, "update_time": None}
+    newer = (new.get("update_time") or 0, RANK[kind]) > (mine["update_time"] or 0, RANK[mine["kind"]]) \
+        or log["tree"] is None
+    if newer and new.get("mapping"):
+        log["tree"] = {"kind": kind, "update_time": new.get("update_time")}
+    fields = lambda c: {k: v for k, v in c.items() if k not in ("mapping", "ai_log")}
+    out = union(fields(new), fields(old)) if newer else union(fields(old), fields(new))
+    out.setdefault("id", new.get("id") or old.get("id"))
+
+    def choose(mid, had, m):
+        """The two copies of a message combined; a copy with a value that lost is kept as a variant."""
+        if had is None or m is None:
+            return had or m
+        had_rank = max(RANK[k] for k in log["seen"].get(mid) or ["export"])
+        win, lose = (m, had) if (stamp(m), RANK[kind]) > (stamp(had), had_rank) else (had, m)
+        both = union(win, lose)
+        if contradicts(lose, both) and lose not in log["variants"].get(mid, []):
+            log["variants"].setdefault(mid, []).append(lose)
+        return both
+
+    def saw(mid):
+        log["seen"][mid] = sorted(set(log["seen"].get(mid, [])) | {kind})
+
+    was, now = old.get("mapping") or {}, new.get("mapping") or {}
+    mapping = {}
+    for nid in sorted(set(was) | set(now)):
+        o, n = was.get(nid), now.get(nid)
+        mid = ((n or {}).get("message") or {}).get("id")
+        node = {"id": nid, "message": choose(mid or nid, (o or {}).get("message"), (n or {}).get("message"))}
+        if o and n:
+            node["parent"], other = (n["parent"], o["parent"]) if newer else (o["parent"], n["parent"])
+            if other != node["parent"]:
+                alts = log.setdefault("otherParents", {}).setdefault(nid, [])
+                if other not in alts:
+                    alts.append(other)
+        else:
+            node["parent"] = (o or n).get("parent")
+        mapping[nid] = node
+        if mid:
+            saw(mid)
+    # Children from the parents: the winning tree's order, then the other's, then the rest.
+    kids = {nid: [] for nid in mapping}
+    for tree in ((now, was) if newer else (was, now)):
+        for nid, n in tree.items():
+            for ch in n.get("children") or []:
+                if ch in mapping and mapping[ch]["parent"] == nid and ch not in kids[nid]:
+                    kids[nid].append(ch)
+    for nid, n in sorted(mapping.items()):
+        if n["parent"] in kids and nid not in kids[n["parent"]]:
+            kids[n["parent"]].append(nid)
+    for nid in mapping:
+        mapping[nid]["children"] = kids[nid]
+
+    for mid in list(log["extra"]):   # now in a tree: its parent is known
+        if mid in mapping and mapping[mid].get("message"):
+            mapping[mid]["message"] = choose(mid, mapping[mid]["message"], log["extra"].pop(mid)["message"])
+    for m in extra:
+        if m["id"] in mapping:
+            mapping[m["id"]]["message"] = choose(m["id"], mapping[m["id"]].get("message"), m)
+        else:
+            had = log["extra"].get(m["id"])
+            log["extra"][m["id"]] = {"message": choose(m["id"], had and had["message"], m),
+                                     "statedParent": (m.get("metadata") or {}).get("parent_id")}
+        saw(m["id"])
+    if source not in log["sources"]:
+        log["sources"].append(source)
+    out["mapping"], out["ai_log"] = mapping, log
+    return out
+
+
+def file_chat(c, source, extra=()):
+    """Merge one chat into logs/chatgpt/conversations; whether its file changed."""
+    path = os.path.join(OUT, "conversations", c["id"] + ".json")
+    old = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else None
+    merged = merge(old, c, source, extra)
+    if merged == old:
+        return False
+    write_json(path, merged)
+    return True
+
+
+def file_chats(z, names, source):
+    """Each chat, merged with what's filed; returns how many changed and {file id: [chat ids that point at it]}."""
     uses = {}
     n = 0
     for member in names:
@@ -89,14 +247,58 @@ def file_chats(z, names):
                 continue
             for fid in set(_FILE.findall(json.dumps(c.get("mapping") or {}))):
                 uses.setdefault(fid, []).append(cid)
-            path = os.path.join(OUT, "conversations", cid + ".json")
-            if os.path.exists(path):
-                old = json.load(open(path, encoding="utf-8"))
-                if (old.get("update_time") or 0) > (c.get("update_time") or 0):
-                    continue   # an older export than the one already filed
-            write_json(path, c)
-            n += 1
+            n += file_chat(dict(c, id=cid), source)
     return n, uses
+
+
+def file_capture(capture):
+    """A browser capture's chats, merged by id with what's filed: each chat's
+    full tree, and its paged messages. A paged message the tree has is a
+    second copy of it (they can differ, e.g. in an image's sanitized flag);
+    one the tree lacks goes to ai_log.extra. Returns how many chats changed."""
+    source = {"kind": "browser", "collected": capture["collected_at"], "month": capture.get("month")}
+    n = 0
+    for rec in capture["conversations"]:
+        if not _ID.match(rec.get("id") or ""):
+            continue
+        tree = rec.get("full_tree") or {k: v for k, v in rec["data"].items() if k not in ("messages", "page_info")}
+        n += file_chat(dict(tree, id=rec["id"], mapping=tree.get("mapping") or {}), source,
+                       rec["data"].get("messages") or [])
+    return n
+
+
+def keep_capture(path, capture, imported):
+    """The raw capture, compressed, in logs/chatgpt/browser/, listed in captures.jsonl."""
+    raw = open(path, "rb").read()
+    sha = hashlib.sha256(raw).hexdigest()
+    name = re.sub(r"[^0-9T]", "", capture["collected_at"])[:15] + "-" + sha[:8] + ".json.zst"
+    dst = os.path.join(OUT, "browser", name)
+    if not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst + ".tmp", "wb") as f:
+            subprocess.run([full.tool("zstd"), "-19", "--long=27", "-q", "-c"], input=raw, stdout=f, check=True)
+        os.replace(dst + ".tmp", dst)
+    cs = capture["conversations"]
+    row = {"collected": capture["collected_at"], "month": capture.get("month"), "timezone": capture.get("timezone"),
+           "file": os.path.relpath(dst, LOGS), "sha256": sha, "bytes": len(raw), "chats": len(cs),
+           "messages": sum(len(c["data"].get("messages") or []) for c in cs),
+           "trees": sum(1 for c in cs if c.get("full_tree")),
+           "partialHistory": sum(1 for c in cs if not c.get("history_complete")),
+           "finished": bool(capture.get("collection_finished")), "warnings": capture.get("warnings"),
+           "imported": imported}
+    jl = os.path.join(OUT, "browser", "captures.jsonl")
+    rows = {}
+    if os.path.exists(jl):
+        for line in open(jl, encoding="utf-8"):
+            r = json.loads(line)
+            rows[r["sha256"]] = r
+    row["imported"] = imported or (rows.get(sha) or {}).get("imported", False)
+    rows[sha] = row
+    with open(jl + ".tmp", "w", encoding="utf-8") as f:
+        for r in sorted(rows.values(), key=lambda r: r["collected"]):
+            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(jl + ".tmp", jl)
+    return row
 
 
 def file_rest(z, archive, uses):
@@ -221,16 +423,41 @@ def list_templates():
     return len(out), [t for t in out.values() if not t.get("name")]
 
 
+def capture_main(path, keep_only):
+    """File a browser capture (see chatgpt-export.js)."""
+    capture = json.load(open(path, encoding="utf-8"))
+    if capture.get("format") != "ai-log-chatgpt-browser-v1":
+        sys.exit("%s isn't a capture from chatgpt-export.js" % path)
+    if not capture.get("collection_finished"):
+        print("warning: the collector stopped early: %s" % "; ".join(capture.get("warnings") or []), file=sys.stderr)
+    n = None if keep_only else file_capture(capture)
+    row = keep_capture(path, capture, not keep_only)
+    print("capture of %s, collected %s: %d chats, %d messages, %d full trees -> %s" % (
+        row["month"], row["collected"], row["chats"], row["messages"], row["trees"], os.path.join(LOGS, row["file"])))
+    if keep_only:
+        print("kept only; its chats weren't merged")
+        return 0
+    print("%d chats changed" % n)
+    n, unnamed = list_templates()
+    print("%d projects and custom GPTs, %d without a name -> %s" % (n, len(unnamed), os.path.join(OUT, "templates.json")))
+    sys.stdout.flush()
+    subprocess.run([sys.executable, os.path.join(HERE, "index.py")], check=False)
+    return 0
+
+
 def main():
-    if len(sys.argv) != 2 or not sys.argv[1].endswith(".zip"):
+    args = [a for a in sys.argv[1:] if a != "--keep-only"]
+    if len(args) != 1 or not args[0].endswith((".zip", ".json")):
         sys.exit(__doc__)
     if full.missing_tools():
         sys.exit("needs %s (brew install zstd imagemagick ffmpeg)" % ", ".join(full.missing_tools()))
-    with zipfile.ZipFile(sys.argv[1]) as z:
-        m = _DATE.search(os.path.basename(sys.argv[1]))
+    if args[0].endswith(".json"):
+        return capture_main(args[0], "--keep-only" in sys.argv)
+    with zipfile.ZipFile(args[0]) as z:
+        m = _DATE.search(os.path.basename(args[0]))
         date = m.group(1) if m else datetime.date(*max(i.date_time for i in z.infolist())[:3]).isoformat()
-        n, uses = file_chats(z, sorted(n for n in z.namelist() if _CHATS.match(n)))
-        print("%d chats" % n)
+        n, uses = file_chats(z, sorted(n for n in z.namelist() if _CHATS.match(n)), {"kind": "export", "date": date})
+        print("%d chats changed" % n)
         n, unnamed = list_templates()
         print("%d projects and custom GPTs, %d without a name -> %s" % (n, len(unnamed), os.path.join(OUT, "templates.json")))
         for t in unnamed:

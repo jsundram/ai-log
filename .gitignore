@@ -2,3 +2,6 @@ logs/
 __pycache__/
 *.tmp
 .DS_Store
+
+# Private browser captures kept beside the monthly collector.
+/chatgpt-browser-*.json

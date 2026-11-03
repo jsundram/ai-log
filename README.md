@@ -24,7 +24,8 @@ logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai ar
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
 logs/claude.ai/routines/<id>.json, routine_runs.jsonl         scheduled cloud tasks and each run, from the same export
 logs/claude.ai/exports/<date>/frames.tar.zst                  every artifact version in that export
-logs/chatgpt/conversations/<id>.json, files.jsonl             ChatGPT chats and their files, from its data export
+logs/chatgpt/conversations/<id>.json, files.jsonl             ChatGPT chats and their files, from its data export and browser captures
+logs/chatgpt/browser/<time>-<sha>.json.zst, captures.jsonl    each browser capture, raw
 logs/chatgpt/templates.json                                   its projects and custom GPTs; name them here
 logs/chatgpt/exports/<date>/files.tar.zst                     the export's files that aren't images
 ```
@@ -60,9 +61,10 @@ archive per export (394 MB of pages is 41 MB together). The index lists each
 chat as a session with app `claude.ai`. The account and login-history file is
 skipped.
 
-ChatGPT chats come from its data export too (Settings → Data controls →
-Export data). The email links to one zip; download it and run
-`python3 chatgpt.py ~/Downloads/<…>.zip`. It files each chat, puts images in
+ChatGPT chats come from a browser capture each month (below) and from its
+data export now and then (Settings → Data controls → Export data). The
+export's email links to one zip, days later; download it and run
+`python3 chatgpt.py ~/Downloads/<…>.zip`. It merges each chat, puts images in
 `logs/images` as AVIF like `full.py` does (176 MB of images is 15 MB), and
 keeps the other files (PDFs, code, zips, ChatGPT sites) in one archive per
 export. `files.jsonl` lists every file with its name, its chats and where it
@@ -70,6 +72,81 @@ is kept. Audio and video are listed but not kept: they're your own
 recordings, and one was 200 MB. The account file, settings, ads and
 `chat.html` (the same chats as one page) are skipped. The index lists each
 chat as a session with app `chatgpt`. It needs `zstd` and ImageMagick.
+
+### Each month: the browser capture
+
+The data export takes days to arrive. `chatgpt-export.js` gets a month's
+chats the same day, from a signed-in ChatGPT tab, and `chatgpt.py` files
+them like an export. Claude can walk you through it:
+
+1. **Copy the script.** In a Claude Code session here, type
+   `! pbcopy < chatgpt-export.js` (the sandbox can't reach the clipboard).
+2. **Run it in ChatGPT.** Open https://chatgpt.com in Chrome, signed in, and
+   open the Console (View → Developer → JavaScript Console, ⌥⌘J). Chrome may
+   ask you to type `allow pasting` first. Paste, press Return, and enter the
+   month as `YYYY-MM`. It collects every chat updated since the first of that
+   month (in the browser's timezone), with all its history: older pages of
+   messages, then each chat's full tree, which holds edited prompts and
+   regenerated answers. Requests go one at a time, ten seconds apart, backing
+   off if rate limited; October 2026 took 202 requests, over half an hour.
+   Leave the tab open and the Mac awake; reloading or leaving the page stops
+   it. It runs in the page because headless browsers kept hitting ChatGPT's
+   security checks; if the page shows a challenge, stop rather than retry.
+   The session token stays in the page's memory and isn't saved.
+3. **Find the download.** When the Console says "Capture downloaded", it's in
+   ~/Downloads as `chatgpt-browser-YYYY-MM.json`, or `… (1).json` if an
+   earlier one is there: `ls -t ~/Downloads/chatgpt-browser-*.json | head -1`
+   names the newest. A capture that stopped early still downloads; its
+   `warnings` say why, and `chatgpt.py` repeats them.
+4. **Import it:** `python3 chatgpt.py "<that file>"`. It merges the chats,
+   keeps the raw capture compressed in `logs/chatgpt/browser/` (listed in
+   `captures.jsonl`), and rebuilds the index. Rerunning it changes nothing;
+   the file in Downloads can then go. `python3 chatgpt.py --keep-only <file>`
+   keeps an older or partial capture without merging it.
+
+A capture and an export are merged into the same per-chat files by id, and
+neither discards what the other supplied (see `chatgpt.py`):
+
+- The export trims each message (no `status`, `weight`, `update_time`, most
+  metadata) and links its tree around hidden steps. Two copies of a message
+  are combined field by field; where they disagree the newer wins, the
+  browser's on a tie, and the other copy is kept in `ai_log.variants`.
+- Tree links come from the newest tree, the browser's on a tie; a link it
+  overrides is kept in `ai_log.otherParents`. Children are rebuilt from the
+  parents, so the tree stays a tree.
+- Paged messages the tree leaves out (web searches and code runs, system
+  notes) go to `ai_log.extra` with the parent their own metadata names, not
+  into the tree. The index uses them for a chat's start and end only: they
+  aren't prompts, so they add no hands-on time.
+- `ai_log.sources` lists each export (by date) and capture (by collection
+  time) a chat came from, and `ai_log.seen` which kinds supplied each message.
+  The index gives each ChatGPT chat's `sources`.
+
+The official export is still worth asking for every few months: it's the
+check on coverage, and the only source of attachments (a capture has none).
+`compare-chatgpt.py capture.json export.zip [YYYY-MM]` compares one with the
+other by message id, printing counts, never content. `python3 -m unittest
+discover -s tests` tests the merge.
+
+**October 2026, checked against the export of November 1:** the capture held
+all 3,191 October messages in the export's 39 October chats, and its full
+trees held the 78 messages on other branches that paging alone missed. The
+only differences in content are `sanitized` flags on images: the paged copy
+differs from the export on three image parts of one message, and the tree's
+copy on 27 messages, all kept as variants. The capture also has 244 records
+the export lacks entirely (145 web searches, 6 code runs, 84 system notes, 9
+assistant messages), 216 of them naming a parent, and 2,016 tree messages
+the export's tree leaves out. October's prompt count in the index was 614 in
+37 chats from the export alone, and is the same after the merge; merging the
+export again on top lost nothing. The raw captures are kept: the first
+(November 1, 20:53: 40 chats, 1,608 messages, paging cut short) and second
+(21:13: 5,275 messages, no trees) were kept without merging; the third
+(November 3, 04:00: 41 chats, 5,669 messages, full trees) was merged.
+
+**Not yet known:** whether a capture finds chats that live only inside a
+project, and attachments (a capture has their names, not their files). The
+endpoints are ChatGPT's own, undocumented, and can change; the collector
+stops on anything unexpected rather than guessing.
 
 The export names projects and custom GPTs only by id. `templates.json` lists
 each one with its chats' titles and dates, a link to it (`url`) and one to

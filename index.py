@@ -120,6 +120,7 @@ class Session:
         self.also = []              # other machines holding an identical copy
         self.git = []               # pushes and pull requests
         self.remote = []            # claude.ai session ids, as in commits' Claude-Session lines
+        self.sources = None         # ChatGPT: where the chat came from, "export" and/or "browser"
 
     def stamp(self, r):
         t = parse_ts(r.get("timestamp"))
@@ -152,7 +153,7 @@ class Session:
             "tokens": dict(self.tokens) or None, "costUSD": self.cost,
             "filesChanged": self.files, "artifacts": self.artifacts, "attachments": self.attachments,
             "template": self.template, "git": self.git,
-            "remoteIds": self.remote,
+            "remoteIds": self.remote, "sources": self.sources,
             "skeleton": os.path.relpath(self.path, os.path.join(HERE, "logs")),
         }
 
@@ -355,6 +356,15 @@ def chatgpt_session(path, templates):
                   and p.get("content_type") == "audio_transcription" and p.get("direction") == "in"]
         typed = "\n".join(p for p in parts if isinstance(p, str))
         s.prompt(t, "voice" if spoken and not typed.strip() else "typed", typed if typed.strip() else "\n".join(spoken))
+    # A browser capture's records outside the tree: tool calls and results,
+    # system notes. They mark when the chat was active, but they aren't
+    # prompts, so they add nothing to hands-on time.
+    log = c.get("ai_log") or {}
+    for e in (log.get("extra") or {}).values():
+        t = parse_ts((e.get("message") or {}).get("create_time"))
+        if t:
+            s.times.append(t)
+    s.sources = sorted({src["kind"] for src in log.get("sources") or []}) or ["export"]
     return s
 
 
