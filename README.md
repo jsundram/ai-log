@@ -273,6 +273,17 @@ and the next run fetches the newer one. A session that goes on after its
 branch is deleted pushes a new one. (The cloud's GitHub proxy can't delete
 branches, so the hook can't clean up after itself.)
 
+Without the key, no pushed transcript can be read, so it's backed up in
+`keys/ai-log/` at the top of the external drives mini-ssd and rover-ssd
+(made 2026-11-03), beside a copy of `transcripts.pem`. That copy of the key
+is passphrase-protected (`openssl pkey -aes256`), so it differs from the
+original byte for byte; the passphrase is in the password manager. To
+restore it, in Terminal, since it asks for the passphrase:
+
+```sh
+openssl pkey -in /Volumes/mini-ssd/keys/ai-log/transcripts.key -out ~/.config/ai-log/transcripts.key
+```
+
 GitLab work (merge requests from a fork, say) isn't on GitHub at all.
 `gitlab.py` keeps its facts, from the public API:
 
