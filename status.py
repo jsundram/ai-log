@@ -9,6 +9,8 @@ github-month-review reads the index, so a month is ready for it when every
 line says "ok". A source that's brought in once a month (an export, a
 capture) is "due" until the month is over, then "behind" until it's done
 after the month's last day. The daily run is "behind" if it's missed a day.
+Each other Mac is "check" if its last run failed on a file or was over a week
+ago; that's a prompt to look, not a failure, since the Mac may just be off.
 
 Two checks ask GitHub (with gh) and GitLab, so run them with the sandbox off:
 
@@ -88,6 +90,11 @@ def checks(m, offline):
     yield m.fresh(when, daily=True), "this Mac (%s)" % MACHINE, "archived %s" % day(when), \
         "python3 ailog.py   (runs daily at 9 with launchd; see install.sh)"
 
+    for path in sorted(glob.glob(os.path.join(LOGS, "*", ".lastrun"))):
+        machine = os.path.basename(os.path.dirname(path))
+        if machine != MACHINE:
+            yield other_mac(m, machine, json.load(open(path)))
+
     exports = sorted(os.path.basename(p) for p in glob.glob(os.path.join(LOGS, "claude.ai", "exports", "*")))
     when = datetime.datetime.combine(datetime.date.fromisoformat(exports[-1]), datetime.time(), TZ) if exports else None
     yield m.fresh(when), "claude.ai export", "last export %s" % day(when), \
@@ -127,6 +134,19 @@ def checks(m, offline):
     built = mtime("index/sessions.jsonl")
     yield "ok" if built and (not inputs or built >= inputs) else "behind", "index", \
         "built %s" % (built.strftime("%b %-d %H:%M") if built else "never"), "python3 index.py"
+
+
+def other_mac(m, machine, run):
+    """Another Mac's daily run, from the .lastrun it leaves. A Mac that's off runs no
+    session either, so a stale one is "check", which doesn't fail the month."""
+    when = datetime.datetime.strptime(run["time"], "%Y-%m-%dT%H:%M:%S%z").astimezone(TZ)
+    look = "on %s, tail ~/Library/Logs/ai-log.log" % machine
+    if run.get("failed"):
+        return "check", machine, "last ran %s; %d files failed" % (day(when), run["failed"]), look
+    if when.date() > m.last or when.date() >= m.today - datetime.timedelta(days=7):
+        return "ok", machine, "last ran %s" % day(when), ""
+    return "check", machine, "last ran %s" % day(when), \
+        "if %s was on since, its daily run has stopped: %s, then ./install.sh" % (machine, look)
 
 
 def nearest(sessions, item, made):

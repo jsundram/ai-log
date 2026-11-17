@@ -17,6 +17,7 @@ logs/<machine>/codex/history.jsonl, session_index.jsonl       prompt log, thread
 logs/<machine>/codex/automations, visualizations              copied as they are
 logs/<machine>/full/…                                         the full archive (below)
 logs/<machine>/timezone.jsonl                                 the machine's timezone, a line each time it changes
+logs/<machine>/.lastrun                                       when its daily run last finished, and how many files failed
 logs/cloud/…                                                  cloud sessions, fetched by cloud.py
 logs/gitlab/projects, merge_requests, events, commits.jsonl  your GitLab activity, fetched by gitlab.py
 logs/index/sessions.jsonl, prompts.jsonl, days.jsonl, gitlab.jsonl  one index over all of it
@@ -51,7 +52,9 @@ run. A month is ready for github-month-review when every line says "ok".
 ones it names: request the claude.ai export, do the ChatGPT browser capture,
 run `/save-artifacts`, then `cloud.py --month` and `gitlab.py --month`
 (github-month-review's `./update.sh` runs both). The daily run covers this
-Mac. Cloud sessions no longer need a scheduled fetch: the hook keeps each
+Mac. Each other Mac gets a line from the `.lastrun` its daily run leaves:
+"check" if it failed on a file, or hasn't run in a week (fine if that Mac was
+off), and "check" never fails the month. Cloud sessions no longer need a scheduled fetch: the hook keeps each
 transcript on GitHub until `cloud.py` collects it.
 
 It asks GitHub whether Claude's commits that month name sessions the index

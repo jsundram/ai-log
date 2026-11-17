@@ -173,7 +173,8 @@ def main():
         print("another ailog run holds %s; exiting" % root, file=sys.stderr)
         return 0
 
-    if a.machine == socket.gethostname().split(".")[0]:   # not when reading a backup
+    this_machine = a.machine == socket.gethostname().split(".")[0]   # not when reading a backup
+    if this_machine:
         note_timezone(root)
 
     state_path = os.path.join(root, ".state.json")
@@ -240,6 +241,11 @@ def main():
 
     pool.shutdown()
     save_state(state_path, state)
+    if this_machine:
+        # Overwritten each run, so status.py can tell from any machine that this one
+        # still runs: an idle run changes nothing else that Dropbox would sync.
+        save_state(os.path.join(root, ".lastrun"),
+                   {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "failed": failed})
     print("%s: %d updated, %d unchanged, %d failed; %.1f MB -> %.1f MB in %.0fs; full archive: %d updated" % (
         a.machine, done, skipped, failed, bytes_in / 1e6, bytes_out / 1e6, time.time() - t0, full_done))
     return 1 if failed else 0
