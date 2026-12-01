@@ -39,6 +39,22 @@ class StageTest(unittest.TestCase):
     def uuids(self, path):
         return [json.loads(l).get("uuid") for l in open(path, encoding="utf-8")][1:]
 
+    def test_an_earlier_copy_archived_on_another_mac_is_kept(self):
+        import subprocess
+        saved, cloud.HERE = cloud.HERE, self.tmp.name
+        try:
+            local = os.path.join(cloud.CODE, "repo")
+            archived = os.path.join(self.tmp.name, "logs", "cloud", "full", "claude", "projects",
+                                    cloud.mangle(local), "session_S1.jsonl.zst")
+            os.makedirs(os.path.dirname(archived))
+            head = json.dumps({"type": "cloud-session", "timestamp": "2026-10-23T22:01:00Z"}) + "\n"
+            subprocess.run(["zstd", "-q", "-o", archived], input=head.encode(), check=True)
+            path, _, outcome = self.stage([rec("c", 3), rec("d", 4)])
+            self.assertEqual(outcome, "elsewhere")
+            self.assertFalse(os.path.exists(path))
+        finally:
+            cloud.HERE = saved
+
     def test_whole_then_truncated_keeps_the_whole(self):
         whole = [rec("a", 1), rec("b", 2), rec("c", 3)]
         path, _, outcome = self.stage(whole)

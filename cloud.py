@@ -53,7 +53,9 @@ Teleport sometimes returns only what came after the session's last
 compaction: the transcript starts with "This session is being continued…"
 while the cloud machine still holds all of it. This flags that as
 "truncated" in teleport.jsonl and warns; a staged copy that starts earlier
-is never replaced by one that starts later. Export the whole transcript by
+is never replaced by one that starts later, nor is an archived copy that
+another Mac fetched (it says to rerun on that Mac, whose staged copy can be
+extended; teleport.jsonl names the Mac). Export the whole transcript by
 hand (see README) and file it with --import, which stages it the same way.
 If the session went on after the earlier copy was made, what's new is added
 to that copy's end ("extended"), so --session refetches one safely.
@@ -70,7 +72,9 @@ import os
 import pty
 import re
 import select
+import shlex
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -405,6 +409,17 @@ def stage(sid, repo, kept, clone_dir):
     prompts = sum(1 for r in kept if r.get("type") == "user" and (r.get("origin") or {}).get("kind") == "human")
     dst = os.path.join(STAGE, "projects", mangle(local), "session_%s.jsonl" % sid)
     lines = [line(r) for r in kept]
+    if not os.path.exists(dst):
+        # Staged copies are per Mac; the archive is shared. One fetched on
+        # another Mac that starts earlier must not be replaced by a later start.
+        archived = os.path.join(HERE, "logs", "cloud", "full", "claude", "projects", mangle(local),
+                                "session_%s.jsonl.zst" % sid)
+        if os.path.exists(archived):
+            head = subprocess.run("zstd -dc %s | head -1" % shlex.quote(archived), shell=True,
+                                  capture_output=True, text=True).stdout
+            have = parse_ts(json.loads(head).get("timestamp") or "") if head.strip() else None
+            if have and have < parse_ts(first):
+                return dst, prompts, "elsewhere"
     if os.path.exists(dst):
         with open(dst, encoding="utf-8") as f:
             have = parse_ts(json.loads(f.readline()).get("timestamp") or "")
@@ -480,7 +495,7 @@ def import_(path, sid, repo):
 def note(**kw):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
-        f.write(json.dumps(dict(time=iso(now()), **kw)) + "\n")
+        f.write(json.dumps(dict(time=iso(now()), machine=socket.gethostname().split(".")[0], **kw)) + "\n")
 
 
 def main():
@@ -564,7 +579,14 @@ def main():
             records = read(src, datetime.datetime.fromtimestamp(start - 60, datetime.timezone.utc))
             short = truncated(records)
             dst, prompts, outcome = stage(sid, repo, records, cdir)
-            kept = outcome == "kept"
+            kept = outcome in ("kept", "elsewhere")
+            if outcome == "elsewhere":
+                note(session=sid, repo=repo, status="elsewhere", prompts=prompts)
+                print("kept    session_%s: the archived copy, fetched on another Mac, starts earlier than "
+                      "this download. Run this on that Mac (teleport.jsonl's \"machine\"), where it can "
+                      "be extended." % sid, file=sys.stderr)
+                subprocess.run(["trash", src] + glob.glob(os.path.splitext(src)[0]), check=False)
+                continue
             # The download now lives in the archive; don't let the daily run
             # file it a second time under the empty repo's folder.
             subprocess.run(["trash", src] + glob.glob(os.path.splitext(src)[0]), check=False)
