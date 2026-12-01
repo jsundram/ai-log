@@ -269,6 +269,13 @@ python3 transcripts.py status                               # which repos have i
 python3 transcripts.py install ~/Dropbox/Code/<repo> ...    # commits the hook; then push
 ```
 
+So you don't forget a new repo, `hook/check-hook.sh` runs when a Claude Code
+session starts (a `SessionStart` hook in `~/.claude/settings.json`, on each
+Mac). In one of your GitHub repos without the hook, it shows a one-line note
+and has Claude offer to install it and push; elsewhere it's silent. It reads
+only the local checkout, so it's instant. The monthly `status.py` lists any
+repo you pushed to that month without it.
+
 After each reply and at the end, the hook (`hook/transcript.sh`, installed
 as `.claude/ai-log/transcript.sh`) gzips the transcript, encrypts it to the
 certificate committed beside it, and force-pushes it to the branch
