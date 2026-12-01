@@ -17,6 +17,9 @@ the new version beside the old one:
     logs/claude.ai/artifacts/<id>/<version>.html
     logs/claude.ai/artifacts.jsonl     one line per artifact version
 
+The saved folder is named for the artifact's uuid, as a data export names
+it, so versions `chats.py` filed under the uuid join the short id's.
+
 A version id starts with the time it was published (seconds since 1970).
 `session` names the local session that published it, from the index, when
 one did; artifacts with none came from claude.ai chats or cloud sessions.
@@ -26,11 +29,13 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "logs", "claude.ai")
+_UUID = re.compile(r"^[0-9a-f-]{36}$")
 
 
 def published_by():
@@ -63,6 +68,13 @@ def main():
         if not line.strip():
             continue
         aid, title, updated, folder, version = line.rstrip("\n").split("\t")
+        if _UUID.match(folder):
+            # The saved folder is the artifact's uuid, which is how a data export
+            # names it; versions chats.py filed under the uuid move to the short id.
+            for key in [k for k in rows if k[0] == folder]:
+                old = rows.pop(key)
+                rows[(aid, key[1])] = {**old, **rows.get((aid, key[1]), {}), "id": aid, "uuid": folder,
+                                       "url": "https://claude.ai/artifact/" + aid}
         src = os.path.join(saved, folder, "index.html")
         dst = os.path.join(OUT, "artifacts", aid, version + ".html")
         if not os.path.exists(dst):

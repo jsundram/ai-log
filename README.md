@@ -25,6 +25,7 @@ logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai ar
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
 logs/claude.ai/routines/<id>.json, routine_runs.jsonl         scheduled cloud tasks and each run, from the same export
 logs/claude.ai/exports/<date>/frames.tar.zst                  every artifact version in that export
+logs/claude.ai/artifact_data/<uuid>/<name>.json               what an artifact's page saved (its database rows), from the same export
 logs/chatgpt/conversations/<id>.json, files.jsonl             ChatGPT chats and their files, from its data export and browser captures
 logs/chatgpt/browser/<time>-<sha>.json.zst, captures.jsonl    each browser capture, raw
 logs/chatgpt/templates.json                                   its projects and custom GPTs; name them here
@@ -51,7 +52,14 @@ run. A month is ready for github-month-review when every line says "ok".
 `update.py` there runs it after fetching. On the 1st, then, the steps are the
 ones it names: request the claude.ai export, do the ChatGPT browser capture,
 run `/save-artifacts`, then `cloud.py --month` and `gitlab.py --month`
-(github-month-review's `./update.sh` runs both). The daily run covers this
+(github-month-review's `./update.sh` runs both). In Claude Code, "update my
+data" does all of it (the `update-data` skill in ~/.claude/skills): it runs
+the ChatGPT capture in Chrome, finds the claude.ai export email and imports
+it, and runs the rest. Your part is clicking Export data on claude.ai and
+entering its emailed code. In a month's first week, the daily run reminds
+you if last month still lacks either export: a dialog with a button that
+opens the export page if the claude.ai export is missing, otherwise a
+notification. The daily run covers this
 Mac. Each other Mac gets a line from the `.lastrun` its daily run leaves:
 "check" if it failed on a file, or hasn't run in a week (fine if that Mac was
 off), and "check" never fails the month. Cloud sessions no longer need a scheduled fetch: the hook keeps each
@@ -73,13 +81,16 @@ an artifact with none came from a claude.ai chat or a cloud session.
 
 claude.ai chats come from its data export (Settings → Privacy → Export data).
 The email links to a manifest listing a few zips. Download the manifest, then
-run `python3 chats.py --open ~/Downloads/manifest-<…>.json` (from a Claude
-Code session, `! python3 chats.py --open …`, since the sandbox can't open a
-browser). It opens each zip's link once in your browser, waits for the
+run `python3 chats.py --open ~/Downloads/manifest-<…>.json`, or give it the
+email's link, `python3 chats.py https://claude.ai/export/<…>`, and it opens
+that and waits for the manifest (from Claude Code, with the sandbox off, since
+the sandbox can't open a browser). A manifest from the last day is used
+rather than opening the link again. It opens each zip's link once in your browser, waits for the
 downloads, and imports them. The links expire after a day and may stop
 working once opened, so a zip already in Downloads is never fetched again. It
 files each chat, project, memory and scheduled cloud task (with every run's
-time, status and session), and keeps every artifact version in one
+time, status and session), keeps what each artifact's page saved (merged
+across exports, so a row it later dropped stays), and keeps every artifact version in one
 archive per export (394 MB of pages is 41 MB together). The index lists each
 chat as a session with app `claude.ai`. The account and login-history file is
 skipped.
@@ -100,7 +111,9 @@ chat as a session with app `chatgpt`. It needs `zstd` and ImageMagick.
 
 The data export takes days to arrive. `chatgpt-export.js` gets a month's
 chats the same day, from a signed-in ChatGPT tab, and `chatgpt.py` files
-them like an export. Claude can walk you through it:
+them like an export. Claude runs it through Claude in Chrome, setting
+`window.AI_LOG_MONTH` first so the script doesn't ask in a popup (a popup
+blocks Chrome control). By hand:
 
 1. **Copy the script.** In a Claude Code session here, type
    `! pbcopy < chatgpt-export.js` (the sandbox can't reach the clipboard).

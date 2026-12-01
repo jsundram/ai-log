@@ -246,6 +246,11 @@ def main():
         # still runs: an idle run changes nothing else that Dropbox would sync.
         save_state(os.path.join(root, ".lastrun"),
                    {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "failed": failed})
+        try:
+            import status   # a notification in a month's first week if its exports are missing
+            status.remind()
+        except Exception as e:
+            print("reminder failed: %s" % e, file=sys.stderr)
     print("%s: %d updated, %d unchanged, %d failed; %.1f MB -> %.1f MB in %.0fs; full archive: %d updated" % (
         a.machine, done, skipped, failed, bytes_in / 1e6, bytes_out / 1e6, time.time() - t0, full_done))
     return 1 if failed else 0

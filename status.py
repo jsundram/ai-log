@@ -20,9 +20,14 @@ Two checks ask GitHub (with gh) and GitLab, so run them with the sandbox off:
 
 It also lists GitLab commits and merge requests no archived session made
 (see index.py), with the session that was running nearest to each: one
-that went on after it was archived, or one that was never fetched.
+that went on after it was archived, or one that was never fetched. A session
+that did other work in the same GitLab project counts up to three days away,
+since a cloud session can go on that long after its last fetch.
 
-It changes nothing. It exits 1 if anything is behind.
+It changes nothing. It exits 1 if anything is behind. The daily run calls its
+remind() as well: in a month's first week, if last month still lacks the
+claude.ai export, a dialog whose button opens the page to ask for it (or a
+notification if only the ChatGPT capture is missing).
 """
 
 import argparse
@@ -157,8 +162,11 @@ def nearest(sessions, item, made):
         if s["kind"] != "main" or s["app"] not in ("claude", "codex") or not s.get("end"):
             continue
         gap = max(local(s["start"]) - made, made - local(s["end"]), datetime.timedelta())
-        if gap < datetime.timedelta(hours=6):
-            near.append((item["project"] not in (s.get("gitlab") or []), gap, s))
+        other = item["project"] not in (s.get("gitlab") or [])
+        # A cloud session can go on for a day or more after its last fetch, so
+        # one that did work in this project counts from further away.
+        if gap < datetime.timedelta(hours=6 if other else 72):
+            near.append((other, gap, s))
     if not near:
         return "no archived session was running then: find the one that made it (README, cloud sessions)"
     _, gap, s = min(near, key=lambda n: n[:2])
@@ -193,6 +201,37 @@ def hook_check(m):
     return "ok" if not bare else "behind", "transcript hook", \
         "every repo pushed to has it" if not bare else "missing in " + ", ".join(r for r, _ in bare), \
         "python3 transcripts.py install %s, then push each" % " ".join(l or r for r, l in bare)
+
+
+EXPORT_PAGE = "https://claude.ai/settings/data-privacy-controls"
+
+
+def remind():
+    """In a month's first week, a reminder if last month still lacks its exports,
+    which only a person can start. The daily run calls this. If the claude.ai
+    export is missing, it's a dialog whose button opens the page to ask for it
+    (a notification can't open a page); it gives up after an hour."""
+    today = datetime.datetime.now(TZ).date()
+    if today.day > 7:
+        return
+    last = (today.replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m")
+    m = Month(last)
+    lacking = [source for state, source, _, _ in checks(m, offline=True)
+               if source in ("claude.ai export", "ChatGPT capture") and state != "ok"]
+    if not lacking:
+        return
+    text = "%s still needs: %s." % (m.first.strftime("%B"), " and ".join(lacking))
+    if "claude.ai export" in lacking:
+        text += " Click Export data on the page this opens, enter the emailed code, then say " \
+                "\"update my data\" in Claude Code."
+        script = ('set r to display dialog %s with title "ai-log" buttons {"Later", "Open export page"} '
+                  'default button 2 giving up after 3600\n'
+                  'if button returned of r is "Open export page" then open location %s'
+                  % (json.dumps(text), json.dumps(EXPORT_PAGE)))
+    else:
+        text += " In Claude Code, say \"update my data\"."
+        script = "display notification %s with title \"ai-log\"" % json.dumps(text)
+    subprocess.run(["osascript", "-e", script], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main():

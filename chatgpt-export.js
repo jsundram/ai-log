@@ -1,10 +1,13 @@
 // Paste into the console of your signed-in https://chatgpt.com tab.
 // Downloads raw responses, never cookies or authorization headers.
+// Set window.AI_LOG_MONTH = 'YYYY-MM' first to skip the prompt (Claude in Chrome
+// does: a prompt blocks it). window.AI_LOG_STATUS is 'running', then 'downloaded'.
 (async () => {
   if (location.origin !== 'https://chatgpt.com') throw new Error('Run on https://chatgpt.com');
-  const month = prompt('Month to collect (YYYY-MM):');
+  const month = window.AI_LOG_MONTH || prompt('Month to collect (YYYY-MM):');
   if (month === null) return;
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error('Expected YYYY-MM');
+  window.AI_LOG_STATUS = 'running';
   // Local calendar boundaries, matching the browser timezone.
   const [year, mon] = month.split('-').map(Number);
   const start = new Date(year, mon - 1, 1).getTime() / 1000;
@@ -147,6 +150,7 @@
   } finally {
     token = undefined;
     download();
+    window.AI_LOG_STATUS = 'downloaded';
     console.info('Capture downloaded. Keep it private; it contains conversation content.');
   }
 })();
