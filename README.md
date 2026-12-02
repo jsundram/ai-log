@@ -20,7 +20,8 @@ logs/<machine>/timezone.jsonl                                 the machine's time
 logs/<machine>/.lastrun                                       when its daily run last finished, and how many files failed
 logs/cloud/…                                                  cloud sessions, fetched by cloud.py
 logs/gitlab/projects, merge_requests, events, commits.jsonl  your GitLab activity, fetched by gitlab.py
-logs/index/sessions.jsonl, prompts.jsonl, days.jsonl, gitlab.jsonl  one index over all of it
+logs/index/sessions.jsonl, prompts.jsonl, days.jsonl, gitlab.jsonl, limits.jsonl  one index over all of it
+logs/<machine>/claude/usage.jsonl                             Claude's usage-limit readings, from the status line (hook/usage.sh)
 logs/claude.ai/artifacts/<id>/<version>.html, artifacts.jsonl  your claude.ai artifacts
 logs/claude.ai/conversations, projects, memories              claude.ai chats, from its data export
 logs/claude.ai/routines/<id>.json, routine_runs.jsonl         scheduled cloud tasks and each run, from the same export
@@ -437,7 +438,35 @@ knowing both. Where the same thing lives in each:
 | Turn length | `system` `turn_duration` | `task_complete.duration_ms` |
 | Tokens | `message.usage` on a reply's first record | `token_count` just before each `task_complete`, a running total |
 | Cost | `cost-state.totalCostUSD` | — |
+| Usage limit | `rateLimit` (`status`, `rateLimitType`, `resetsAt`) on a request refused at a limit; readings come from the status line instead (below) | `token_count.rate_limits`: `primary` / `secondary` with `used_percent`, `window_minutes`, `resets_at`, and `plan` |
 | Published artifacts | `frame-link` | — |
+
+When `skeleton.py` changes in a way old skeletons should catch up on, bump
+`skeleton.VERSION`: it is part of each file's signature, so every Mac's next
+daily run redoes its skeletons.
+
+### Usage limits
+
+`logs/index/limits.jsonl` has one line per reading of a subscription's usage
+limits (`app`, `window` `five_hour` or `seven_day`, `used` percent, `resets`) and
+one per request refused at a limit (`hit`). github-month-review takes each
+week's highest weekly reading from it, to show whether a subscription was used
+to its limit.
+
+Codex writes its readings into every session. Claude Code writes only the
+refusals; its readings reach the status line and nowhere else. So the status
+line command in `~/.claude/settings.json` runs `hook/usage.sh` after saving its
+input, and that appends to `~/.cache/claude-usage.jsonl` each time a reading
+changes. `ailog.py` archives that file as `logs/<machine>/claude/usage.jsonl`.
+Each Mac needs the status line change once:
+
+```
+… mv ~/.cache/claude-statusline.$$.json ~/.cache/claude-statusline.json; ~/Dropbox/Code/ai-log/hook/usage.sh >/dev/null 2>&1; printf …
+```
+
+Claude's readings start on 2026-12-01, when this began; before that only its
+refusals are known. Claude and claude.ai share one limit; ChatGPT on the web
+records none.
 
 ## The full archive
 

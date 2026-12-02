@@ -59,6 +59,10 @@ def sources(claude_dir, codex_dir):
         h = os.path.join(claude_dir, "history.jsonl")
         if os.path.exists(h):
             yield h, os.path.join("claude", "history.jsonl"), skeleton.ClaudeHistory
+        # The subscription's usage windows, logged by the status line (hook/usage.sh).
+        u = os.path.join(os.path.expanduser("~"), ".cache", "claude-usage.jsonl")
+        if os.path.exists(u):
+            yield u, os.path.join("claude", "usage.jsonl"), None
     if codex_dir:
         # Archiving moves a rollout from sessions/ to archived_sessions/; file
         # names are unique, so key by name to keep one copy.
@@ -201,7 +205,8 @@ def main():
             st = os.stat(src)
         except OSError:
             continue
-        sig = [st.st_size, st.st_mtime_ns]
+        # A skeleton's signature carries skeleton.VERSION, so bumping it redoes them on every Mac.
+        sig = [st.st_size, st.st_mtime_ns] + ([skeleton.VERSION] if fn else [])
         dst = os.path.join(root, rel)
         if a.force or state.get(rel) != sig or not os.path.exists(dst):
             try:

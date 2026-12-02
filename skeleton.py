@@ -11,6 +11,9 @@ titles, artifacts, cost) because telling typed prompts from agent traffic
 depends on them.
 """
 
+# Bump when a change here should redo every machine's skeletons: ailog.py keys on it.
+VERSION = 3                 # 2: usage-limit readings (Codex) and limit hits (Claude); 3: every Codex reading
+
 MAX_TEXT = 20000            # a typed prompt or a reply, incl. pasted content
 MAX_THINKING = 4000
 MAX_TOOL_RESULT_OK = 200
@@ -208,6 +211,10 @@ class Claude(Ticks):
                 self.usage_seen.add(m.get("id"))
                 msg["usage"] = {k: u[k] for k in USAGE_KEEP if k in u}
             rec["message"] = msg
+            # A request refused at a usage limit: which window, and when it lifts.
+            rl = (r.get("apiErrorParams") or {}).get("rate_limit_info")
+            if isinstance(rl, dict):
+                rec["rateLimit"] = {k: rl[k] for k in ("status", "rateLimitType", "resetsAt") if k in rl}
             tur = _claude_tool_use_result(r.get("toolUseResult"))
             if tur:
                 rec["toolUseResult"] = tur
@@ -370,7 +377,9 @@ def _codex_text_blocks(content):
 
 class Codex(Ticks):
     """One Codex rollout. Token counts arrive after every model call; only the
-    last one before each task_complete (and at end of file) is kept."""
+    last one before each task_complete (and at end of file) is kept, plus any
+    whose usage-limit reading differs from the next one's: a turn refused at the
+    limit never completes, and its reading would otherwise be lost."""
 
     def __init__(self):
         self.tokens = None
@@ -382,7 +391,9 @@ class Codex(Ticks):
         self.tick(r, out)
         et = (out.get("payload") or {}).get("type")
         if et == "token_count":
-            self.tokens = out
+            prev, self.tokens = self.tokens, out
+            if prev and prev["payload"].get("rate_limits") != out["payload"].get("rate_limits"):
+                return prev
             return None
         if et == "task_complete" and self.tokens:
             out, self.tokens = [self.tokens, out], None
@@ -391,6 +402,22 @@ class Codex(Ticks):
     def flush(self):
         t, self.tokens = self.tokens, None
         return t
+
+
+def _codex_limits(rl):
+    """The plan's usage windows at this point: percent used, window length, reset time."""
+    if not isinstance(rl, dict):
+        return None
+    out = {}
+    for name in ("primary", "secondary"):
+        w = rl.get(name)
+        if isinstance(w, dict):
+            out[name] = {k: w[k] for k in ("used_percent", "window_minutes", "resets_at", "resets_in_seconds")
+                         if w.get(k) is not None}
+    for k, short in (("plan_type", "plan"), ("rate_limit_reached_type", "reached")):
+        if rl.get(k):
+            out[short] = rl[k]
+    return out or None
 
 
 def _codex(r):
@@ -417,6 +444,9 @@ def _codex(r):
         if et == "token_count":
             info = p.get("info") or {}
             base["payload"] = {"type": et, "total_token_usage": info.get("total_token_usage")}
+            limits = _codex_limits(p.get("rate_limits"))
+            if limits:
+                base["payload"]["rate_limits"] = limits
         elif et == "item_completed":
             item = _codex_item(p.get("item") or {})
             if item is None:

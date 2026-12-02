@@ -19,6 +19,10 @@ three files in one shape, for github-month-review and anything else that asks
                     it within two minutes of its making. Each such session's row
                     lists the project under "gitlab"; a fork's commits count
                     for the project it's forked from.
+    limits.jsonl    one line per subscription usage-limit reading or hit: app,
+                    window (five_hour, seven_day), percent used, when it resets.
+                    Claude's come from the status line (hook/usage.sh) and from
+                    requests refused at a limit; Codex's from its own logs.
 
 The index is derived; it is rebuilt from scratch each time and never edited.
 Run it on one machine at a time (it reads every machine's folder), so two
@@ -109,6 +113,39 @@ def records(path):
                 yield r
 
 
+# --- usage limits -----------------------------------------------------------
+# Each subscription's limits come in windows: Claude's five_hour and seven_day,
+# Codex's primary and secondary (named here by length). A reading is the share
+# of a window used at that moment; a hit is a request refused because one ran
+# out. limits.jsonl holds both, one line each, so a reader can take a window's
+# peak (the reading just before it resets) or count the hits.
+
+WINDOWS = {300: "five_hour", 10080: "seven_day"}
+
+
+def limit_row(t, app, machine, window, used, resets, hit=False, plan=None):
+    if isinstance(resets, (int, float)):
+        resets = iso(datetime.datetime.fromtimestamp(resets, datetime.timezone.utc))
+    row = {"time": t, "app": app, "machine": machine, "window": window, "used": used, "resets": resets}
+    if hit:
+        row["hit"] = True
+    if plan:
+        row["plan"] = plan
+    return row
+
+
+def usage_rows(machine, path):
+    """Claude's readings as the status line saw them (hook/usage.sh), one row per window."""
+    for r in records(path):
+        if not isinstance(r.get("t"), (int, float)):
+            continue
+        t = datetime.datetime.fromtimestamp(r["t"], datetime.timezone.utc)
+        for window in ("five_hour", "seven_day"):
+            w = r.get(window)
+            if isinstance(w, dict) and w.get("used") is not None:
+                yield limit_row(t, "claude", machine, window, w["used"], w.get("resets"), hit=w["used"] >= 100)
+
+
 class Session:
     def __init__(self, machine, app, path):
         self.machine, self.app, self.path = machine, app, path
@@ -129,6 +166,7 @@ class Session:
         self.remote = []            # claude.ai session ids, as in commits' Claude-Session lines
         self.sources = None         # ChatGPT: where the chat came from, "export" and/or "browser"
         self.gitlab = []            # GitLab projects it made commits or merge requests for
+        self.limits = []            # usage-limit readings and hits, for limits.jsonl
 
     def stamp(self, r):
         t = parse_ts(r.get("timestamp"))
@@ -200,6 +238,10 @@ def claude_session(machine, path):
                 s.prompt(ts, "queued", p)
         elif t in ("user", "assistant"):
             m = r.get("message") or {}
+            rl = r.get("rateLimit")
+            if ts and isinstance(rl, dict) and rl.get("status") == "rejected":
+                s.limits.append(limit_row(ts, "claude", s.machine, rl.get("rateLimitType"), 100,
+                                          rl.get("resetsAt"), hit=True))
             if t == "assistant":
                 if m.get("model") and m["model"] != "<synthetic>":
                     s.models[m["model"]] += 1
@@ -274,6 +316,17 @@ def codex_session(machine, path, names):
             s.models[p["model"]] += 1
         elif t == "event_msg" and p.get("type") == "token_count":
             last_tokens = p.get("total_token_usage") or last_tokens
+            rl = p.get("rate_limits") or {}
+            for name in ("primary", "secondary"):
+                w = rl.get(name)
+                if ts and isinstance(w, dict) and w.get("used_percent") is not None:
+                    resets = w.get("resets_at")
+                    if resets is None and w.get("resets_in_seconds") is not None:
+                        resets = ts.timestamp() + w["resets_in_seconds"]
+                    s.limits.append(limit_row(ts, "codex", s.machine, WINDOWS.get(w.get("window_minutes"),
+                                              "%sm" % w.get("window_minutes")), w["used_percent"], resets,
+                                              hit=w["used_percent"] >= 100,
+                                              plan=rl.get("plan")))
         elif t == "event_msg" and p.get("type") == "item_completed":
             it = p.get("item") or {}
             if it.get("type") == "UserMessage" and not s.subagent:
@@ -454,11 +507,14 @@ def main():
     ap.add_argument("--logs", default=os.path.join(HERE, "logs"))
     a = ap.parse_args()
 
-    sessions, prompts, histories = [], [], []
+    sessions, prompts, histories, limits = [], [], [], []
     for mdir in sorted(glob.glob(os.path.join(a.logs, "*", ""))):
         machine = os.path.basename(mdir.rstrip(os.sep))
         if machine in ("images", "index", "claude.ai", "chatgpt"):
             continue
+        u = os.path.join(mdir, "claude", "usage.jsonl")
+        if os.path.exists(u):
+            limits += usage_rows(machine, u)
         for f in glob.glob(os.path.join(mdir, "claude", "projects", "**", "*.jsonl"), recursive=True):
             sessions.append(claude_session(machine, f))
         names = {}
@@ -554,7 +610,14 @@ def main():
                          "apps": dict(d["apps"]), "machines": dict(d["machines"])}
                         for k, d in days.items()))
     dump("gitlab.jsonl", gitlab)
-    print("%d sessions, %d prompts, %d days -> %s" % (len(sessions), len(prompts), len(days), out))
+
+    # Codex repeats a reading on every turn: keep each (window, reset, percent) once, at its first sighting.
+    first = {}
+    for r in sorted(limits + [r for s in sessions for r in s.limits], key=lambda r: r["time"]):
+        first.setdefault((r["app"], r["window"], (r["resets"] or "")[:13], r["used"], r.get("hit", False)), r)
+    dump("limits.jsonl", (dict(r, time=iso(r["time"])) for r in sorted(first.values(), key=lambda r: r["time"])))
+    print("%d sessions, %d prompts, %d days, %d limit readings -> %s"
+          % (len(sessions), len(prompts), len(days), len(first), out))
     return 0
 
 
